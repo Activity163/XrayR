@@ -9,7 +9,8 @@ Xboard 使用与 V2board 兼容的 UniProxy API，XrayR 通过 **NewV2board** �
 ## 基本对接配置
 
 1. 在 `config.yml` 中配置 `PanelType:` 填写 `"Xboard"` 或 `"NewV2board"`。
-2. Xboard 需要启用 `EnableVless: true` 时请在配置文件中手动开启，面板端不支持在线配置 vless。
+2. VLESS 节点建议开启 `EnableVless: true`：XrayR 用它读取面板 `network_settings` 里的 `path` / `serviceName`；
+   flow 始终以面板下发的为准，本地 `VlessFlow` 只会在启动时提示被忽略。
 3. Xboard 支持审计规则下发（路由规则），**只有动作为 `block`（阻断）的规则生效**；`dns` / `direct` / `proxy` 规则会被忽略并在日志里提示一次。
 4. 面板与 XrayR 请使用同一批次的版本（XrayR 1.2.0 起需要面板提供 `UniProxy/alive`、`UniProxy/status` 和节点禁用信号），旧面板仍可对接，只是缺少状态回传。
 
@@ -346,7 +347,7 @@ Xboard 后台前端编译自上游完整版，下面这些选项节点后端用�
 
 ### Xboard 与 V2board 有什么区别？
 
-Xboard 是 V2board 的现代化分支，后端基于 Laravel 11 + Octane，前后端分离架构。在 API 层面，Xboard 兼容 V2board 的 UniProxy 接口，因此 XrayR 使用 `NewV2board` 或 `Xboard` 类型均可对接。
+Xboard 是 V2board 的现代化分支，后端基于 Laravel 12 + Octane，前后端分离架构。在 API 层面，Xboard 兼容 V2board 的 UniProxy 接口，因此 XrayR 使用 `NewV2board` 或 `Xboard` 类型均可对接。
 
 ### 面板配置变更后多久生效？
 

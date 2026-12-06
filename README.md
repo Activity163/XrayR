@@ -53,7 +53,7 @@ VLESS 节点建议加一行 `EnableVless: true`。一个进程可以配多个节
 | --- | --- |
 | `xrayr menu` | 管理菜单 |
 | `xrayr status` | 运行状态 |
-| `xrayr logs 200` | 最近 200 行日志 |
+| `xrayr logs 200` | 最近 200 行日志，并持续跟随 |
 | `xrayr restart` | 重启 |
 | `xrayr update` | 更新到最新版本 |
 | `xrayr enable` / `disable` | 开机自启 开 / 关 |

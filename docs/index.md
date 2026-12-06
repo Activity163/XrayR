@@ -6,8 +6,7 @@ XrayR is an Xboard backend for Xray-core. This documentation focuses on safe con
 
 ```bash
 # 1. 安装（生成带注释的配置模板，不启动）
-curl -fsSL https://raw.githubusercontent.com/Activity163/XrayR/master/release/install.sh -o install.sh
-sudo bash install.sh install
+curl -fsSL https://raw.githubusercontent.com/Activity163/XrayR/master/release/install.sh -o /tmp/xrayr.sh && sudo bash /tmp/xrayr.sh
 
 # 2. 改配置里的 4 个字段：ApiHost / ApiKey / NodeID / NodeType
 xrayr edit
@@ -32,3 +31,5 @@ xrayr menu
 - [CLI reference](cli.md)
 - [Diagnostics](diagnostics.md)
 - [Troubleshooting](troubleshooting.md)
+- [Panels and protocols](panels.md)
+- [Xboard setup](dui-jie-xboard/xboard.md)

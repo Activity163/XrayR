@@ -1,7 +1,7 @@
 site_name: XrayR Documentation
 site_description: XrayR configuration, diagnostics, and panel integration documentation
-repo_url: https://github.com/XrayR-project/XrayR
-site_url: https://xrayr-project.github.io/XrayR/
+repo_url: https://github.com/Activity163/XrayR
+site_url: https://github.com/Activity163/XrayR
 docs_dir: docs
 nav:
   - Home: index.md

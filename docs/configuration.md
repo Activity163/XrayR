@@ -6,8 +6,9 @@ XrayR supports versioned configuration. New files should start with:
 ConfigVersion: 1
 ```
 
-Three templates are provided:
+Four templates are provided:
 
+- `release/config/config.template.yml`: the commented template the installer writes to `/etc/XrayR/config.yml`;
 - `release/config/config.minimal.yml`: required fields only;
 - `release/config/config.yml.example`: common options;
 - `release/config/config.full.yml`: all advanced options.
