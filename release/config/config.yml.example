@@ -27,6 +27,10 @@ Nodes:
       SpeedLimit: 0 # Mbps, Local settings will replace remote settings, 0 means disable
       DeviceLimit: 0 # Local settings will replace remote settings, 0 means disable
       RuleListPath: # /etc/XrayR/rulelist Path to local rulelist file
+      # Send the API key as the X-Node-Token header instead of the token query
+      # parameter, so the credential never appears in a URL (logs, proxy, CDN).
+      # The panel must already accept the header: upgrade Xboard first.
+      TokenInHeader: false
     ControllerConfig:
       ListenIP: 0.0.0.0 # IP address you want to listen
       SendIP: 0.0.0.0 # IP address you want to send pacakage

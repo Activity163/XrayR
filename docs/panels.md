@@ -52,6 +52,14 @@ takes the node down: network errors, 5xx and other 4xx keep it running on the
 last valid configuration. A CDN or reverse proxy in front of the panel must pass
 the `X-Node-State` header through.
 
+A node **deleted** from the panel, while the local configuration still points at
+its ID, is answered with HTTP 404 and `X-Node-State: absent` on the same two
+endpoints. The node treats it exactly like a switched-off node: it stops serving,
+deletes its snapshot and keeps polling, so the inbound does not stay open with
+nobody able to see or revoke its users. It comes back by itself once the panel
+serves that node ID again. A bare 404 — a proxy, a wrong path, an older panel —
+stays a "panel unavailable" answer and keeps the snapshot.
+
 An empty user list is applied after the next pull confirms it, so the node stops
 serving users who were all banned, expired or removed from its groups, while a
 single bad answer cannot disconnect everyone.

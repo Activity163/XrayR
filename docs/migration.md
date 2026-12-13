@@ -14,9 +14,16 @@ A changed configuration is fully parsed and validated before the active instance
 
 ## Panel snapshot cache
 
-Validated node information, users, and audit rules are saved under the configured cache directory. API keys, passwords, and private keys are never written to snapshots. On restart, a fresh snapshot may be used when the panel is unavailable.
+Validated node information, users, and audit rules are saved under the configured cache directory. API keys, panel tokens, private keys, and the per-user password are never written to snapshots: the password is derived from the user UUID by every adapter this build ships, and `Load` restores it. The user UUID stays, because it is what keeps the node serving while the panel is unreachable. On restart, a fresh snapshot may be used when the panel is unavailable.
 
 A node without users is saved with an empty user list and restored as such. When the panel disables a node, its snapshot is deleted, so a restart during a panel outage cannot bring a switched-off node back.
+
+A snapshot file is named after the panel host and the node ID, deliberately not after the node type. Until this changed, switching a node between Shadowsocks and VLESS wrote a second file and left the first one behind forever — three such leftovers existed on the HKLite node, each still holding the user list of its time. On first start after the upgrade:
+
+- a snapshot written under the old naming is adopted, keeping its original `saved_at`, so a week-old copy does not look fresh; a startup that falls back to a snapshot does not write it back either, so `saved_at` keeps meaning "the last time the panel answered";
+- leftovers of the same node are removed once per process, on the first save;
+- snapshots of other nodes in the same directory are left alone;
+- a leftover whose checksum no longer matches today's payload (older builds wrote different fields) is removed rather than used — it could not have been served anyway.
 
 ## Upgrading to 1.2.0
 
