@@ -1,28 +1,19 @@
 package redact
 
 import (
-	"net/url"
-	"strings"
-
+	"github.com/XrayR-project/XrayR/internal/scrub"
 	"github.com/XrayR-project/XrayR/panel"
 )
 
-const Mask = "***REDACTED***"
+const Mask = scrub.Mask
 
-// URL removes query parameters and user information from a URL.
-func URL(value string) string {
-	parsed, err := url.Parse(value)
-	if err != nil {
-		if index := strings.IndexByte(value, '?'); index >= 0 {
-			return value[:index]
-		}
-		return value
-	}
-	parsed.RawQuery = ""
-	parsed.ForceQuery = false
-	parsed.User = nil
-	return parsed.String()
-}
+// URL removes query parameters and user information from a URL. The primitive
+// lives in internal/scrub so that the api package can use it without importing
+// panel through this package.
+func URL(value string) string { return scrub.URL(value) }
+
+// Text scrubs credentials from an arbitrary string before it is logged.
+func Text(value string) string { return scrub.Text(value) }
 
 // Config returns a deep-enough copy suitable for display and status endpoints.
 func Config(source *panel.Config) *panel.Config {

@@ -52,12 +52,20 @@ func New(apiConfig *api.Config) *APIClient {
 	} else {
 		nodeType = strings.ToLower(apiConfig.NodeType)
 	}
-	// Create Key for each requests
-	base.Client.SetQueryParams(map[string]string{
+	// Create Key for each requests. The token is a credential: sending it as a
+	// query parameter writes it into every URL that is logged or proxied, so it
+	// moves to a header when the panel supports one. node_id and node_type are
+	// not secrets and stay in the query string.
+	query := map[string]string{
 		"node_id":   strconv.Itoa(apiConfig.NodeID),
 		"node_type": nodeType,
-		"token":     apiConfig.Key,
-	})
+	}
+	if apiConfig.TokenInHeader {
+		base.Client.SetHeader(api.NodeTokenHeader, apiConfig.Key)
+	} else {
+		query["token"] = apiConfig.Key
+	}
+	base.Client.SetQueryParams(query)
 	// Read local rule list
 	localRuleList := api.ReadLocalRuleList(apiConfig.RuleListPath)
 	if apiConfig.VlessFlow != "" {
@@ -84,6 +92,11 @@ const panelName = "Xboard"
 // once, so xrayr_panel_requests_total counts logical results rather than
 // transport events: a 200 whose body fails to parse is reported as a failure.
 func (c *APIClient) parseResponse(res *resty.Response, path string, err error) (*simplejson.Json, error) {
+	if err == nil && api.IsNodeRemovedResponse(res) {
+		removed := api.NodeRemovedError(path, panelName, c.NodeID)
+		api.ObservePanelError(panelName, path, removed)
+		return nil, removed
+	}
 	if err == nil && api.IsNodeDisabledResponse(res) {
 		disabled := api.NodeDisabledError(path, panelName, c.NodeID)
 		api.ObservePanelError(panelName, path, disabled)
@@ -105,13 +118,13 @@ func (c *APIClient) parseResponse(res *resty.Response, path string, err error) (
 	return rtn, nil
 }
 
-// forgetETagsIfDisabled drops every cached ETag when the panel reports the node
-// disabled, so that once it is re-enabled the panel sends full payloads rather
-// than a 304 against state the node has already torn down. It is only called
-// from GetNodeInfo and GetUserList, which both run on the node monitor's
+// forgetETagsIfGone drops every cached ETag when the panel reports the node
+// disabled or deleted, so that once it comes back the panel sends full payloads
+// rather than a 304 against state the node has already torn down. It is only
+// called from GetNodeInfo and GetUserList, which both run on the node monitor's
 // goroutine, the sole writer of eTags.
-func (c *APIClient) forgetETagsIfDisabled(err error) {
-	if errors.Is(err, api.ErrNodeDisabled) {
+func (c *APIClient) forgetETagsIfGone(err error) {
+	if errors.Is(err, api.ErrNodeDisabled) || errors.Is(err, api.ErrNodeRemoved) {
 		for key := range c.eTags {
 			delete(c.eTags, key)
 		}
@@ -135,7 +148,7 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 
 	nodeInfoResp, err := c.parseResponse(res, path, err)
 	if err != nil {
-		c.forgetETagsIfDisabled(err)
+		c.forgetETagsIfGone(err)
 		return nil, err
 	}
 	body, err := nodeInfoResp.Encode()
@@ -201,7 +214,7 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 
 	usersResp, err := c.parseResponse(res, path, err)
 	if err != nil {
-		c.forgetETagsIfDisabled(err)
+		c.forgetETagsIfGone(err)
 		return nil, err
 	}
 	// A 200 response must carry the "users" key. A missing key is a malformed

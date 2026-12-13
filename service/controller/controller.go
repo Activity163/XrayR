@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -184,21 +185,28 @@ func (c *Controller) Start() error {
 	if nodeErr == nil {
 		userInfo, nodeErr = c.apiClient.GetUserList()
 	}
-	// A node the panel switched off must not come back from the snapshot. Start
-	// it offline instead: the monitors keep polling and bring it up once the
-	// panel enables it again.
-	if errors.Is(nodeErr, api.ErrNodeDisabled) {
-		return c.startDisabled()
+	// A node the panel switched off or deleted must not come back from the
+	// snapshot. Start it offline instead: the monitors keep polling and bring it
+	// up once the panel serves the node again.
+	if errors.Is(nodeErr, api.ErrNodeDisabled) || errors.Is(nodeErr, api.ErrNodeRemoved) {
+		return c.startOffline(nodeErr)
 	}
 	if nodeErr == nil && !c.config.DisableGetRule {
 		if provider, ok := c.apiClient.(api.RuleProvider); ok {
 			rules, _ = provider.GetNodeRule()
 		}
 	}
+	// snapshotUsed records that the runtime configuration below came from the
+	// snapshot instead of the panel. Such a snapshot must not be written back:
+	// Save stamps the current time, so a copy loaded today would look fresh for
+	// another MaxAge and never expire, and "saved_at" would stop meaning "the
+	// last time the panel answered".
+	snapshotUsed := false
 	if nodeErr != nil && c.snapshotStore != nil {
 		var savedAt time.Time
 		newNodeInfo, userInfo, rules, savedAt, nodeErr = c.snapshotStore.Load()
 		if nodeErr == nil {
+			snapshotUsed = true
 			c.logger.WithField("saved_at", savedAt).Warn("Panel is unavailable; using the last valid snapshot")
 		} else if os.IsNotExist(nodeErr) {
 			c.logger.Warn("Panel is unavailable and no snapshot exists; ignoring snapshot error")
@@ -229,7 +237,9 @@ func (c *Controller) Start() error {
 			c.logger.Print(err)
 		}
 	}
-	if c.snapshotStore != nil {
+	// Only a configuration that came from the panel is written back; see
+	// snapshotUsed above.
+	if c.snapshotStore != nil && !snapshotUsed {
 		if err := c.snapshotStore.Save(newNodeInfo, userInfo, rules); err != nil {
 			c.logger.WithError(err).Warn("Failed to save runtime snapshot")
 		}
@@ -246,17 +256,21 @@ func (c *Controller) Start() error {
 	return nil
 }
 
-// startDisabled starts the controller without an inbound because the panel
-// reports the node as disabled.
-func (c *Controller) startDisabled() error {
-	c.logger.Warn("Panel reports this node as disabled; it stays offline until the panel enables it")
+// startOffline starts the controller without an inbound because the panel
+// reports the node as switched off or as no longer existing.
+func (c *Controller) startOffline(reason error) error {
+	if errors.Is(reason, api.ErrNodeRemoved) {
+		c.logger.Warn("Panel reports this node as deleted; it stays offline. Re-create the node with the same ID in the panel, or remove it from this configuration")
+	} else {
+		c.logger.Warn("Panel reports this node as disabled; it stays offline until the panel enables it")
+	}
 	c.nodeDisabled.Store(true)
 	c.publishState(nil, nil, "")
 	c.removeSnapshot()
-	// The node may be enabled later with TLS, so register the cert monitor; it
-	// is a no-op while there is no TLS node.
+	// The node may come back with TLS, so register the cert monitor; it is a
+	// no-op while there is no TLS node.
 	c.startMonitors(!c.config.EnableREALITY)
-	c.recordNodeDisabled()
+	c.recordOffline(reason)
 	return nil
 }
 
@@ -436,8 +450,8 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		if errors.Is(err, api.ErrNodeNotModified) {
 			nodeInfoChanged = false
 			newNodeInfo = c.currentNode()
-		} else if errors.Is(err, api.ErrNodeDisabled) {
-			c.takeNodeDown()
+		} else if errors.Is(err, api.ErrNodeDisabled) || errors.Is(err, api.ErrNodeRemoved) {
+			c.takeNodeOffline(err)
 			return nil
 		} else {
 			// A transport, HTTP or JSON failure is an *api.APIError and passes
@@ -488,8 +502,8 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	// Update User
 	newUserInfo, err := c.apiClient.GetUserList()
 	notModified := errors.Is(err, api.ErrUserNotModified)
-	if errors.Is(err, api.ErrNodeDisabled) {
-		c.takeNodeDown()
+	if errors.Is(err, api.ErrNodeDisabled) || errors.Is(err, api.ErrNodeRemoved) {
+		c.takeNodeOffline(err)
 		return nil
 	}
 	if err != nil && !notModified {
@@ -710,11 +724,28 @@ func (c *Controller) nodeStatus(users *[]api.UserInfo) *api.NodeStatus {
 	return status
 }
 
-// recordNodeDisabled surfaces the disabled state in diagnostics.
-func (c *Controller) recordNodeDisabled() {
+// recordOffline surfaces the offline reason in diagnostics: "node disabled by
+// panel" or "node removed from panel".
+//
+// The sentinel text is stored rather than err.Error(): the error reaching this
+// point is an *api.APIError that also names the operation, the panel and the node
+// ID, which the diagnostics page shows next to the node already.
+func (c *Controller) recordOffline(reason error) {
 	c.stateMu.Lock()
-	c.lastError = api.ErrNodeDisabled.Error()
+	c.lastError = offlineMessage(reason)
 	c.stateMu.Unlock()
+}
+
+// offlineMessage maps the reason to the short sentence the status endpoints show.
+func offlineMessage(reason error) string {
+	switch {
+	case errors.Is(reason, api.ErrNodeRemoved):
+		return api.ErrNodeRemoved.Error()
+	case errors.Is(reason, api.ErrNodeDisabled):
+		return api.ErrNodeDisabled.Error()
+	default:
+		return reason.Error()
+	}
 }
 
 // removeSnapshot deletes the runtime snapshot, if snapshots are enabled.
@@ -723,37 +754,65 @@ func (c *Controller) removeSnapshot() {
 		return
 	}
 	if err := c.snapshotStore.Remove(); err != nil {
-		c.logger.WithError(err).Warn("Failed to remove the runtime snapshot of the disabled node")
+		c.logger.WithError(err).Warn("Failed to remove the runtime snapshot of an offline node")
 	}
 }
 
 // takeNodeDown stops serving after the panel reported the node as disabled.
+// Kept as the disabled-specific entry point; the monitors call
+// takeNodeOffline with the reason they received.
+func (c *Controller) takeNodeDown() {
+	c.takeNodeOffline(api.ErrNodeDisabled)
+}
+
+// takeNodeOffline stops serving after the panel reported the node as disabled or
+// as no longer existing.
 //
 // The inbound and its limiter are removed at once, so no new connection is
 // accepted, and the snapshot is deleted so a restart during a panel outage
 // cannot bring the node back. The user list and tag stay in the runtime state
 // (with the node cleared) until the user monitor has pushed the traffic counted
-// before the shutdown; the panel still accepts push for a disabled node.
+// before the shutdown.
+//
+// A deleted node is treated exactly like a disabled one: nothing in the panel can
+// manage it any more, and leaving the inbound open would keep serving users whose
+// access can no longer be revoked. The node comes back by itself once the panel
+// serves the same node ID again.
+//
 // Runs on the node monitor's goroutine; later calls while offline are no-ops.
-func (c *Controller) takeNodeDown() {
+func (c *Controller) takeNodeOffline(reason error) {
 	if c.nodeDisabled.Load() {
 		return
 	}
 	_, users, tag := c.runtimeSnapshot()
+	removed := errors.Is(reason, api.ErrNodeRemoved)
 	if tag != "" {
 		if err := c.removeOldTag(tag); err != nil {
-			c.logger.WithError(err).Error("Failed to remove the inbound of the disabled node")
+			c.logger.WithError(err).Error("Failed to remove the inbound of an offline node")
 		}
 		_ = c.DeleteInboundLimiter(tag)
 	}
-	c.publishState(nil, users, tag)
+	if removed {
+		// A deleted node has no push endpoint either: the panel answers 404 there
+		// too, so the remaining traffic has nowhere to go. Keeping the users would
+		// only retry that report every period and hold the list in memory forever.
+		c.publishState(nil, nil, "")
+	} else {
+		// A disabled node still accepts push, so its users stay until the traffic
+		// counted before the shutdown has been reported.
+		c.publishState(nil, users, tag)
+	}
 	c.nodeDisabled.Store(true)
 	c.emptyUsersPending.Store(false)
 	c.removeSnapshot()
-	c.recordNodeDisabled()
+	c.recordOffline(reason)
 	count := 0
 	if users != nil {
 		count = len(*users)
+	}
+	if removed {
+		c.logger.Warnf("Panel reports this node as deleted; stopped serving %d users and deleted the snapshot. Re-create the node with the same ID in the panel, or remove it from this configuration", count)
+		return
 	}
 	c.logger.Warnf("Panel disabled the node; stopped serving %d users", count)
 }
@@ -1135,10 +1194,19 @@ func (c *Controller) coreHeartbeatMonitor() error {
 	return nil
 }
 
-// probeInbound dials the node's inbound listener. A completed TCP handshake is
-// the signal; nothing is written, so the probe is never counted as user traffic.
+// probeInbound dials the node's inbound listener. A completed handshake is the
+// signal; nothing is written, so the probe is never counted as user traffic.
+//
+// A bare TCP dial is enough for a plaintext inbound, but on a TLS one it makes
+// xray-core log "http: TLS handshake error … EOF" every time it runs — two lines
+// a minute in journald on a node with two TLS inbounds, which buries real errors.
+// For those the probe completes a TLS handshake instead: it proves the same thing
+// (the listener accepts and answers) and leaves no error behind.
 func (c *Controller) probeInbound(node *api.NodeInfo) error {
 	address := net.JoinHostPort(probeHost(c.config.ListenIP), strconv.Itoa(int(node.Port)))
+	if node.EnableTLS && !node.EnableREALITY {
+		return probeTLS(address, probeServerName(c.config.CertConfig, node))
+	}
 	connection, err := net.DialTimeout("tcp", address, coreProbeTimeout)
 	if err != nil {
 		return err
@@ -1146,6 +1214,37 @@ func (c *Controller) probeInbound(node *api.NodeInfo) error {
 	// The handshake already proved liveness; a close failure adds nothing.
 	_ = connection.Close()
 	return nil
+}
+
+// probeTLS completes a TLS handshake with the node's own listener.
+func probeTLS(address, serverName string) error {
+	dialer := &net.Dialer{Timeout: coreProbeTimeout}
+	connection, err := tls.DialWithDialer(dialer, "tcp", address, &tls.Config{
+		ServerName: serverName,
+		// The probe answers "is the listener still there", not "is the chain
+		// valid" — the certificate monitor covers that separately. Verifying here
+		// would turn an expired certificate into an endless restart loop.
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+	})
+	if err != nil {
+		return err
+	}
+	return connection.Close()
+}
+
+// probeServerName picks the SNI the probe presents. A node with RejectUnknownSni
+// rejects every name but the configured domain, so CertDomain wins; the panel's
+// host is the next best guess, and localhost is what an unconfigured node
+// accepts.
+func probeServerName(certConfig *mylego.CertConfig, node *api.NodeInfo) string {
+	if certConfig != nil && certConfig.CertDomain != "" {
+		return certConfig.CertDomain
+	}
+	if node != nil && node.Host != "" {
+		return node.Host
+	}
+	return "localhost"
 }
 
 // probeHost turns a configured listen address into something dialable from the

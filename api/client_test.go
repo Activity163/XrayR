@@ -116,6 +116,37 @@ func TestCheckResponseClassifiesTransportErrors(t *testing.T) {
 	assert.Equal(t, api.ErrorServer, apiErr.Kind)
 }
 
+func TestNodeStateSignalsAreRecognisedByStatusAndHeader(t *testing.T) {
+	response := func(status int, state string) *resty.Response {
+		header := http.Header{}
+		if state != "" {
+			header.Set(api.NodeStateHeader, state)
+		}
+		return &resty.Response{RawResponse: &http.Response{StatusCode: status, Header: header}}
+	}
+
+	assert.True(t, api.IsNodeRemovedResponse(response(http.StatusNotFound, api.NodeStateAbsent)))
+	assert.False(t, api.IsNodeRemovedResponse(response(http.StatusNotFound, "")),
+		"a bare 404 is a proxy or a wrong path, not a deleted node")
+	assert.False(t, api.IsNodeRemovedResponse(response(http.StatusGone, api.NodeStateAbsent)))
+	assert.False(t, api.IsNodeRemovedResponse(nil))
+
+	assert.True(t, api.IsNodeDisabledResponse(response(http.StatusGone, api.NodeStateDisabled)))
+	assert.False(t, api.IsNodeDisabledResponse(response(http.StatusNotFound, api.NodeStateDisabled)))
+}
+
+func TestNodeRemovedErrorIsClassifiedAndMatchable(t *testing.T) {
+	err := api.NodeRemovedError("/config", "Xboard", 9)
+
+	assert.ErrorIs(t, err, api.ErrNodeRemoved)
+	var apiErr *api.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, api.ErrorNodeRemoved, apiErr.Kind)
+	assert.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+	assert.Equal(t, 9, apiErr.NodeID)
+	assert.NotContains(t, err.Error(), "token=", "the error must not carry credentials")
+}
+
 func TestAPIErrorRedactsCredentialsFromTransportErrors(t *testing.T) {
 	cause := stderrors.New(`Get "https://panel.example.com/api/v1/server/UniProxy/config?token=super-secret": dial tcp: i/o timeout`)
 

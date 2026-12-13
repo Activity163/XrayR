@@ -3,6 +3,7 @@ package snapshot
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"regexp"
 	"testing"
 	"time"
@@ -181,4 +182,90 @@ func TestIdentityIsStableAcrossHostCaseAndPath(t *testing.T) {
 	lower := Identity(api.ClientInfo{APIHost: "https://panel.example.com", NodeID: 12, NodeType: "vless"})
 
 	assert.Equal(t, lower, upper)
+}
+
+func TestIdentityIgnoresTheNodeType(t *testing.T) {
+	vless := Identity(api.ClientInfo{APIHost: "https://panel.example.com", NodeID: 12, NodeType: "Vless"})
+	shadowsocks := Identity(api.ClientInfo{APIHost: "https://panel.example.com", NodeID: 12, NodeType: "Shadowsocks"})
+	otherNode := Identity(api.ClientInfo{APIHost: "https://panel.example.com", NodeID: 13, NodeType: "Vless"})
+
+	assert.Equal(t, vless, shadowsocks, "a type change must reuse the same snapshot file")
+	assert.NotEqual(t, vless, otherNode)
+}
+
+// writeSnapshotFile stores a payload under an explicit file name, which is how a
+// snapshot written by an older build looks on disk.
+func writeSnapshotFile(t *testing.T, directory, name string, payload Payload) string {
+	t.Helper()
+	checksum, err := payloadChecksum(payload)
+	require.NoError(t, err)
+	payload.Checksum = checksum
+	data, err := json.Marshal(payload)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(directory, 0o700))
+	path := filepath.Join(directory, name)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	return path
+}
+
+func legacyPayload(info api.ClientInfo, nodeType string, savedAt time.Time) Payload {
+	return Payload{
+		Version:  Version,
+		Identity: legacyIdentity(info.APIHost, info.NodeID, nodeType),
+		SavedAt:  savedAt,
+		Node:     api.NodeInfo{NodeType: nodeType, NodeID: info.NodeID, Port: 443},
+		Users:    []api.UserInfo{{UID: 1, Email: "a@example.com", UUID: "uuid-1"}},
+	}
+}
+
+func TestLoadAdoptsLegacySnapshotAfterUpgrade(t *testing.T) {
+	store := newStore(t, time.Hour)
+	legacy := legacyPayload(testClientInfo(), "Shadowsocks", time.Now().UTC())
+	legacyPath := writeSnapshotFile(t, store.directory, legacy.Identity+".json", legacy)
+
+	node, users, _, savedAt, err := store.Load()
+
+	require.NoError(t, err, "an upgrade must not lose the only configuration the node has")
+	assert.Equal(t, "Shadowsocks", node.NodeType)
+	require.Len(t, *users, 1)
+	assert.False(t, savedAt.IsZero(), "the original timestamp is preserved, not refreshed")
+	_, err = os.Stat(store.path())
+	assert.NoError(t, err, "the snapshot is adopted under the new file name")
+	_, err = os.Stat(legacyPath)
+	assert.ErrorIs(t, err, os.ErrNotExist, "the legacy file name is gone")
+}
+
+func TestSavePrunesLegacyOrphansOfThisNodeOnly(t *testing.T) {
+	store := newStore(t, time.Hour)
+	info := testClientInfo()
+
+	orphan := legacyPayload(info, "Vmess", time.Now().Add(-48*time.Hour).UTC())
+	orphanPath := writeSnapshotFile(t, store.directory, orphan.Identity+".json", orphan)
+
+	otherNode := api.ClientInfo{APIHost: info.APIHost, NodeID: 99, NodeType: "Vless"}
+	foreign := legacyPayload(otherNode, "Vless", time.Now().UTC())
+	foreignPath := writeSnapshotFile(t, store.directory, foreign.Identity+".json", foreign)
+
+	require.NoError(t, store.Save(testNode(), testUsers(), nil))
+
+	_, err := os.Stat(orphanPath)
+	assert.ErrorIs(t, err, os.ErrNotExist, "this node's stale type snapshot is removed")
+	_, err = os.Stat(foreignPath)
+	assert.NoError(t, err, "another node's snapshot in the same directory is kept")
+}
+
+func TestSaveDropsThePerUserPasswordAndLoadRestoresIt(t *testing.T) {
+	store := newStore(t, time.Hour)
+	users := &[]api.UserInfo{{UID: 1, Email: "a@example.com", UUID: "uuid-1", Passwd: "uuid-1"}}
+
+	require.NoError(t, store.Save(testNode(), users, nil))
+
+	data, err := os.ReadFile(store.path())
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), `"Passwd": "uuid-1"`, "the password must not be written to disk")
+
+	_, loaded, _, _, err := store.Load()
+	require.NoError(t, err)
+	require.Len(t, *loaded, 1)
+	assert.Equal(t, "uuid-1", (*loaded)[0].Passwd, "the adapter derives it from the UUID")
 }

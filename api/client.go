@@ -3,12 +3,15 @@ package api
 import (
 	"bufio"
 	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
+
+	"github.com/XrayR-project/XrayR/internal/scrub"
 )
 
 // NewHTTPClient builds the resty client shared by every panel adapter: a bounded
@@ -18,6 +21,11 @@ import (
 func NewHTTPClient(apiConfig *Config) *resty.Client {
 	client := resty.New()
 	client.SetRetryCount(3)
+	// resty logs the complete request URL on every retry, and adapters put the
+	// panel token in the query string, so the default logger writes a credential
+	// into the log of any node that hits a network hiccup. Route its messages
+	// through the redacting logger instead.
+	client.SetLogger(panelLogger{})
 	if apiConfig.Timeout > 0 {
 		client.SetTimeout(time.Duration(apiConfig.Timeout) * time.Second)
 	} else {
@@ -27,8 +35,9 @@ func NewHTTPClient(apiConfig *Config) *resty.Client {
 		var responseErr *resty.ResponseError
 		if errors.As(err, &responseErr) {
 			// responseErr.Response holds the last response from the server and
-			// responseErr.Err the original transport error.
-			log.Print(responseErr.Err)
+			// responseErr.Err the original transport error, which resty formats
+			// with the full request URL.
+			log.Print(scrub.Text(responseErr.Err.Error()))
 		}
 	})
 	client.SetBaseURL(apiConfig.APIHost)
@@ -79,19 +88,42 @@ func ReadLocalRuleList(path string) []DetectRule {
 const (
 	NodeStateHeader   = "X-Node-State"
 	NodeStateDisabled = "disabled"
+	// NodeStateAbsent marks a 404 whose cause is "this node does not exist". The
+	// header is what distinguishes it from a 404 produced by a proxy or a wrong
+	// path, which must keep the node running on its snapshot like any other
+	// panel outage.
+	NodeStateAbsent = "absent"
+
+	// NodeTokenHeader carries the panel token when ApiConfig.TokenInHeader is
+	// enabled. Xboard prefers it over the token query parameter, so the
+	// credential never enters a URL and therefore never reaches an access log, a
+	// reverse proxy or a CDN.
+	NodeTokenHeader = "X-Node-Token"
 )
 
 // IsNodeDisabledResponse reports whether res is the panel's "node disabled" signal.
 func IsNodeDisabledResponse(res *resty.Response) bool {
 	return res != nil &&
-		res.StatusCode() == 410 &&
+		res.StatusCode() == http.StatusGone &&
 		strings.EqualFold(strings.TrimSpace(res.Header().Get(NodeStateHeader)), NodeStateDisabled)
+}
+
+// IsNodeRemovedResponse reports whether res is the panel's "node deleted" signal.
+func IsNodeRemovedResponse(res *resty.Response) bool {
+	return res != nil &&
+		res.StatusCode() == http.StatusNotFound &&
+		strings.EqualFold(strings.TrimSpace(res.Header().Get(NodeStateHeader)), NodeStateAbsent)
 }
 
 // NodeDisabledError wraps ErrNodeDisabled in an APIError so it is both
 // classified for metrics and matchable with errors.Is(err, ErrNodeDisabled).
 func NodeDisabledError(path, panel string, nodeID int) error {
-	return &APIError{Kind: ErrorNodeDisabled, Operation: path, Panel: panel, NodeID: nodeID, StatusCode: 410, Err: ErrNodeDisabled}
+	return &APIError{Kind: ErrorNodeDisabled, Operation: path, Panel: panel, NodeID: nodeID, StatusCode: http.StatusGone, Err: ErrNodeDisabled}
+}
+
+// NodeRemovedError wraps ErrNodeRemoved the same way.
+func NodeRemovedError(path, panel string, nodeID int) error {
+	return &APIError{Kind: ErrorNodeRemoved, Operation: path, Panel: panel, NodeID: nodeID, StatusCode: http.StatusNotFound, Err: ErrNodeRemoved}
 }
 
 // CheckResponse validates the transport-level outcome of a panel request before

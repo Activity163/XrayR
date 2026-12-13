@@ -19,6 +19,12 @@ type Config struct {
 	SpeedLimit   float64 `mapstructure:"SpeedLimit" json:"SpeedLimit" yaml:"SpeedLimit"`
 	DeviceLimit  int     `mapstructure:"DeviceLimit" json:"DeviceLimit" yaml:"DeviceLimit"`
 	RuleListPath string  `mapstructure:"RuleListPath" json:"RuleListPath,omitempty" yaml:"RuleListPath,omitempty"`
+	// TokenInHeader sends the panel token as the X-Node-Token header instead of
+	// the token query parameter. Xboard accepts both, preferring the header; only
+	// the query form puts the credential into a URL, where resty, an upstream
+	// proxy and a CDN all keep records of it. Keep it false until the panel runs
+	// a build that understands the header.
+	TokenInHeader bool `mapstructure:"TokenInHeader" json:"TokenInHeader" yaml:"TokenInHeader"`
 }
 
 // NodeStatus Node status

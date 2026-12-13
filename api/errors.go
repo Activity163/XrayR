@@ -19,6 +19,12 @@ var (
 	// was switched off. Unlike a transport or server error it is not a reason to
 	// keep serving from the last snapshot: the controller takes the node down.
 	ErrNodeDisabled = errors.New("node disabled by panel")
+	// ErrNodeRemoved is returned when the panel reports that the node no longer
+	// exists — it was deleted while this configuration still points at it. It
+	// takes the node down exactly like ErrNodeDisabled, because a deleted node
+	// cannot be managed from the panel any more: leaving it running would keep an
+	// inbound open and its users served with nobody able to see or revoke them.
+	ErrNodeRemoved = errors.New("node removed from panel")
 )
 
 const (
@@ -30,6 +36,7 @@ const (
 	ErrorInvalidPayload ErrorKind = "invalid_payload"
 	ErrorServer         ErrorKind = "server"
 	ErrorNodeDisabled   ErrorKind = "node_disabled"
+	ErrorNodeRemoved    ErrorKind = "node_removed"
 )
 
 // APIError provides stable machine-readable error classification without
