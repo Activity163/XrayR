@@ -5,6 +5,54 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A node deleted in the panel is taken offline. Xboard answers `config` and
+  `user` with HTTP 404 and `X-Node-State: absent`; the node removes its inbound,
+  deletes its snapshot and keeps polling, exactly like a switched-off node. Its
+  user list is dropped as well: a deleted node has no push endpoint either, so the
+  remaining traffic has nowhere to go and keeping the list would only retry that
+  report every period. Before this, a deleted node kept running from its
+  snapshot: the panel had no entry for
+  it, so nothing could disable, edit or revoke the users it still served. Seen on
+  the HKLite node, where node 9 was deleted at 03:03 and kept listening on 10010
+  while every pull answered 400. A bare 404 (a proxy, a wrong path, an older
+  panel) is still "panel unavailable" and keeps the snapshot.
+- The liveness probe no longer leaves a log line behind on TLS inbounds. A bare
+  TCP dial to a TLS listener makes xray-core log `http: TLS handshake error … EOF`;
+  on the HKLite node, with two TLS inbounds, that was two lines a minute in
+  journald. The probe now completes a real handshake (SNI from
+  `CertConfig.CertDomain`, then the node `Host`) and closes. REALITY and plaintext
+  inbounds keep the TCP probe, which they answer without an error.
+
+### Security
+
+- resty's own logger is replaced by a redacting one. resty prints the complete
+  request URL on every retry, and the panel token is a query parameter, so any
+  network hiccup wrote the token into the node's journald (observed on the HKLite
+  node on 2026-11-30 and 2026-12-01). The replacement keeps the operation, the
+  target host and the transport error, and drops the query string.
+  `Log.Level` never filtered those lines because resty's default logger writes
+  to the standard library logger, not to logrus.
+- The transport-error hook redacts credentials too, and the scrubbing primitives
+  moved to `internal/scrub` so packages that cannot import `panel` (such as
+  `api`) can use them. `internal/redact` keeps its public functions.
+- Snapshots are named after the panel host and the node ID only. The node type
+  used to be part of the identity, so switching a node between Shadowsocks and
+  VLESS left a second file behind forever: the HKLite node had three such
+  leftovers, one per type change, each still holding the user list of
+  its time. A snapshot written under the old naming is adopted on first start
+  (keeping its original `saved_at`), and leftovers of the same node are removed
+  on the first save. Snapshots of other nodes in the same directory are kept.
+- `Passwd` is no longer written to a snapshot. It is derived from the UUID by
+  every adapter this build ships, and `Load` restores it; the UUID stays, because
+  it is what keeps the node serving while the panel is unreachable. The doc
+  sentence claiming that no password is written is now true.
+- A leftover snapshot whose checksum no longer matches today's payload struct is
+  removed rather than kept: older builds wrote different fields, so it could
+  never have been served. Verification is still required before a snapshot is
+  used — discovery and cleanup read the file, `Load` checks it.
+
 ## [1.2.0] - 2026-11-26
 
 The node now follows the panel when it is switched off, tells the panel what it
