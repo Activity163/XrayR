@@ -7,7 +7,7 @@ import (
 )
 
 var (
-	version  = "1.2.0"
+	version  = "1.3.0"
 	codename = "XrayR"
 	intro    = "An Xray backend for the Xboard panel"
 )
