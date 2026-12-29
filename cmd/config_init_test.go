@@ -17,7 +17,7 @@ func TestConfigInitNonInteractive(t *testing.T) {
 	command := newConfigInitCommand()
 	command.SetArgs([]string{
 		"--panel", "Xboard", "--api-host", "https://panel.example.com", "--api-key", "secret",
-		"--node-id", "7", "--node-type", "Vless", "--output", output, "--skip-doctor",
+		"--node-id", "7", "--node-type", "Vless", "--token-in-header", "--output", output, "--skip-doctor",
 	})
 	var stdout bytes.Buffer
 	command.SetOut(&stdout)
@@ -29,6 +29,7 @@ func TestConfigInitNonInteractive(t *testing.T) {
 	require.False(t, loaded.HasErrors())
 	assert.Equal(t, "Xboard", loaded.Config.NodesConfig[0].PanelType)
 	assert.Equal(t, "secret", loaded.Config.NodesConfig[0].ApiConfig.Key)
+	assert.True(t, loaded.Config.NodesConfig[0].ApiConfig.TokenInHeader)
 }
 
 func TestConfigInitNonInteractiveDoesNotOverwrite(t *testing.T) {

@@ -4,13 +4,13 @@
 
 Xboard 使用与 V2board 兼容的 UniProxy API，XrayR 通过 **NewV2board** 面板类型即可对接 Xboard。
 
-从 XrayR v0.10.0 起，`PanelType` 支持直接填写 `"Xboard"`，它是 `"NewV2board"` 的别名，两者完全等价。
+当前版本中 `PanelType` 支持直接填写 `"Xboard"`，它是 `"NewV2board"` 的别名，两者完全等价。
 
 ## 基本对接配置
 
 1. 在 `config.yml` 中配置 `PanelType:` 填写 `"Xboard"` 或 `"NewV2board"`。
-2. Xboard 需要启用 `EnableVless: true` 时请在配置文件中手动开启，面板端不支持在线配置 vless。
-3. Xboard 支持审计规则下发（路由规则），如需使用审计功能请确保 Xboard 面板已配置相应规则。
+2. `NodeType` 可写 `Vmess`、`Vless`、`Shadowsocks`（大小写不敏感），通常不需要打开 `EnableVless`；该开关仅用于把旧的 `V2ray` 类型切换为 VLESS。
+3. Xboard 支持审计规则下发（阻断路由），如需使用审计功能请确保 Xboard 面板已配置相应规则。
 
 > **说明**
 >
@@ -32,6 +32,7 @@ Nodes:
       Timeout: 30
       EnableVless: false
       VlessFlow: "xtls-rprx-vision"
+      TokenInHeader: true # 通过 X-Node-Token 请求头发送 ApiKey
       SpeedLimit: 0
       DeviceLimit: 0
       RuleListPath: # /etc/XrayR/rulelist
@@ -52,17 +53,23 @@ Nodes:
 
 ### 对接方式说明
 
-XrayR 通过 REST API 周期性拉取 Xboard 面板配置，默认每 60 秒（`UpdatePeriodic`）同步一次节点信息和用户列表，并通过 POST 请求上报用户流量。
+XrayR 通过 REST API 周期性拉取 Xboard 面板配置，默认每 60 秒（`UpdatePeriodic`）同步一次节点信息、用户列表和在线设备，并通过 POST 请求上报流量与节点负载。
 
 | 操作 | API 端点 | 方法 |
 |------|----------|------|
 | 获取节点配置 | `/api/v1/server/UniProxy/config` | GET |
 | 获取用户列表 | `/api/v1/server/UniProxy/user` | GET |
 | 上报用户流量 | `/api/v1/server/UniProxy/push` | POST |
+| 上报在线设备 | `/api/v1/server/UniProxy/alive` | POST |
+| 上报负载与同步状态 | `/api/v1/server/UniProxy/status` | POST |
 
 > **说明**
 >
 > XrayR 会使用 ETag 机制进行增量更新，避免不必要的数据传输。当面板配置未变更时返回 HTTP 304，XrayR 将跳过本次更新。
+>
+> 面板返回 `410 + X-Node-State: disabled`（节点禁用）或 `404 + X-Node-State: absent`（节点删除）时，XrayR 立即停止该节点的入站、清理本地快照并继续轮询；节点恢复后自动重新上线。普通 404、5xx 或网络故障不会触发停服。
+>
+> 合法的空用户列表会让 XrayR 移除全部旧用户；不会再把“最后一个用户被删除或到期”误当成面板故障。
 
 ## 对接 Shadowsocks2022
 
@@ -155,21 +162,10 @@ Xboard 面板需在节点配置中启用 Reality（TLS 类型选择 2），XrayR
 ```yaml
 ControllerConfig:
   EnableREALITY: true
-  REALITYConfigs:
-    Show: true
-    Dest: www.microsoft.com:443
-    ProxyProtocolVer: 0
-    ServerNames:
-      - www.microsoft.com
-    PrivateKey: "your-private-key"
-    ShortIds:
-      - ""
-      - "abcdef0123456789"
+  DisableLocalREALITYConfig: true # 使用面板下发的 REALITY 参数
 ```
 
-> **说明**
->
-> 如果已在 Xboard 面板侧配置了 Reality 参数，建议设置 `DisableLocalREALITYConfig: true` 以优先使用面板下发的配置。
+如果要用本地 REALITY 参数，则保持 `DisableLocalREALITYConfig: false` 并配置 `REALITYConfigs`。面板下发模式不要求本地 `REALITYConfigs` 存在。
 
 ## 配置参数说明
 
@@ -179,6 +175,7 @@ ControllerConfig:
 |------|------|------|
 | `ApiHost` | string | Xboard 面板地址，示例 `https://panel.example.com` |
 | `ApiKey` | string | 面板通讯密钥（对应 Xboard 节点配置中的 `token`） |
+| `TokenInHeader` | bool | `true` 时用 `X-Node-Token` 请求头发送 ApiKey，避免密钥进入 URL 和访问日志；旧面板保持 `false` |
 | `NodeID` | int | 节点 ID |
 | `NodeType` | string | 节点类型：`V2ray`, `Vmess`, `Vless`, `Trojan`, `Shadowsocks` |
 | `Timeout` | int | API 请求超时时间（秒），默认 5 秒 |
@@ -210,7 +207,7 @@ ControllerConfig:
 
 ### Xboard 与 V2board 有什么区别？
 
-Xboard 是 V2board 的现代化分支，后端基于 Laravel 11 + Octane，前后端分离架构。在 API 层面，Xboard 兼容 V2board 的 UniProxy 接口，因此 XrayR 使用 `NewV2board` 或 `Xboard` 类型均可对接。
+Xboard 是 V2board 的现代化分支，后端基于 Laravel + Octane，前后端分离架构。在 API 层面，Xboard 兼容 V2board 的 UniProxy 接口，并由 XrayR 的 `NewV2board` 适配器对接。
 
 ### 面板配置变更后多久生效？
 

@@ -35,6 +35,7 @@ Nodes:
       DeviceLimit: 0
       RuleListPath: ""
       DisableCustomConfig: false
+      TokenInHeader: true
     ControllerConfig:
       ListenIP: 0.0.0.0
       SendIP: 0.0.0.0

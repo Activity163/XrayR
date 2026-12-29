@@ -26,6 +26,9 @@ type Config struct {
 	DeviceLimit         int     `mapstructure:"DeviceLimit" json:"DeviceLimit" yaml:"DeviceLimit"`
 	RuleListPath        string  `mapstructure:"RuleListPath" json:"RuleListPath,omitempty" yaml:"RuleListPath,omitempty"`
 	DisableCustomConfig bool    `mapstructure:"DisableCustomConfig" json:"DisableCustomConfig" yaml:"DisableCustomConfig"`
+	// TokenInHeader sends ApiKey as X-Node-Token instead of a URL query
+	// parameter. Supported by Xboard; disabled by default for older panels.
+	TokenInHeader bool `mapstructure:"TokenInHeader" json:"TokenInHeader,omitempty" yaml:"TokenInHeader,omitempty"`
 }
 
 // NodeStatus Node status
@@ -34,6 +37,18 @@ type NodeStatus struct {
 	Mem    float64
 	Disk   float64
 	Uptime uint64
+	// Detailed counters used by panels such as Xboard. Mem and Disk above stay
+	// as usage percentages for legacy adapters.
+	MemTotal   uint64
+	MemUsed    uint64
+	SwapTotal  uint64
+	SwapUsed   uint64
+	DiskTotal  uint64
+	DiskUsed   uint64
+	Users      int
+	Goroutines int
+	LastSyncAt int64
+	SyncError  string
 }
 
 type NodeInfo struct {
@@ -78,6 +93,9 @@ type NodeInfo struct {
 	Security            string
 	Key                 string
 	RejectUnknownSni    bool
+	Decryption          string
+	Mode                string
+	Extra               json.RawMessage
 }
 
 type UserInfo struct {

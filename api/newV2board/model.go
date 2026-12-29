@@ -24,27 +24,31 @@ type shadowsocks struct {
 		Path string `json:"path"`
 		Host string `json:"host"`
 	} `json:"obfs_settings"`
-	ServerKey string `json:"server_key"`
+	ServerKey  string `json:"server_key"`
+	Plugin     string `json:"plugin"`
+	PluginOpts string `json:"plugin_opts"`
+}
+
+// networkSettings covers the camelCase shape emitted by Xboard. Some older
+// V2board derivatives send the same object as network_settings for VLESS, so
+// that variant is decoded separately and merged without discarding either.
+type networkSettings struct {
+	Path        string           `json:"path"`
+	Host        string           `json:"host"`
+	Headers     *json.RawMessage `json:"headers"`
+	ServiceName string           `json:"serviceName"`
+	Header      *json.RawMessage `json:"header"`
+	Mode        string           `json:"mode"`
+	Extra       json.RawMessage  `json:"extra"`
 }
 
 type v2ray struct {
-	Network         string `json:"network"`
-	NetworkSettings struct {
-		Path        string           `json:"path"`
-		Host        string           `json:"host"`
-		Headers     *json.RawMessage `json:"headers"`
-		ServiceName string           `json:"serviceName"`
-		Header      *json.RawMessage `json:"header"`
-	} `json:"networkSettings"`
-	VlessNetworkSettings struct {
-		Path        string           `json:"path"`
-		Host        string           `json:"host"`
-		Headers     *json.RawMessage `json:"headers"`
-		ServiceName string           `json:"serviceName"`
-		Header      *json.RawMessage `json:"header"`
-	} `json:"network_settings"`
-	VlessFlow        string `json:"flow"`
-	VlessTlsSettings struct {
+	Network              string          `json:"network"`
+	NetworkSettings      networkSettings `json:"networkSettings"`
+	VlessNetworkSettings networkSettings `json:"network_settings"`
+	Decryption           string          `json:"decryption"`
+	VlessFlow            string          `json:"flow"`
+	VlessTlsSettings     struct {
 		ServerPort string `json:"server_port"`
 		Dest       string `json:"dest"`
 		Xver       uint64 `json:"xver"`
@@ -68,7 +72,8 @@ type route struct {
 }
 
 type user struct {
-	Id         int    `json:"id"`
-	Uuid       string `json:"uuid"`
-	SpeedLimit int    `json:"speed_limit"`
+	Id          int    `json:"id"`
+	Uuid        string `json:"uuid"`
+	SpeedLimit  int    `json:"speed_limit"`
+	DeviceLimit int    `json:"device_limit"`
 }

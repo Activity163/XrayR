@@ -55,6 +55,7 @@ type NodeState struct {
 	DeviceLimit         string
 	RuleListPath        string
 	DisableCustomConfig bool
+	TokenInHeader       bool
 
 	ListenIP             string
 	SendIP               string
@@ -199,6 +200,7 @@ func (n *NodeState) Config() (*panel.NodesConfig, error) {
 		Timeout: parseInt(n.Timeout), EnableVless: n.EnableVless, VlessFlow: n.VlessFlow,
 		SpeedLimit: parseFloat(n.SpeedLimit), DeviceLimit: parseInt(n.DeviceLimit),
 		RuleListPath: n.RuleListPath, DisableCustomConfig: n.DisableCustomConfig,
+		TokenInHeader: n.TokenInHeader,
 	}
 	ctrl := &controller.Config{
 		ListenIP: n.ListenIP, SendIP: n.SendIP, UpdatePeriodic: parseInt(n.UpdatePeriodic),
@@ -279,6 +281,7 @@ func nodeFromConfig(node *panel.NodesConfig) NodeState {
 		state.Timeout, state.EnableVless, state.VlessFlow = strconv.Itoa(a.Timeout), a.EnableVless, a.VlessFlow
 		state.SpeedLimit, state.DeviceLimit = formatFloat(a.SpeedLimit), strconv.Itoa(a.DeviceLimit)
 		state.RuleListPath, state.DisableCustomConfig = a.RuleListPath, a.DisableCustomConfig
+		state.TokenInHeader = a.TokenInHeader
 	}
 	if node.ControllerConfig == nil {
 		return state

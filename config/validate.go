@@ -30,8 +30,14 @@ func Validate(cfg *panel.Config) []Issue {
 		}
 	}
 	if cfg.Diagnostics != nil && cfg.Diagnostics.Enable {
-		if _, _, err := net.SplitHostPort(cfg.Diagnostics.Listen); err != nil {
+		host, _, err := net.SplitHostPort(cfg.Diagnostics.Listen)
+		if err != nil {
 			issues = append(issues, Issue{Severity: SeverityError, Path: "Diagnostics.Listen", Message: "invalid listen address", Suggestion: "use host:port, for example 127.0.0.1:8080"})
+		} else if ip := net.ParseIP(host); (ip == nil && !strings.EqualFold(host, "localhost")) || (ip != nil && !ip.IsLoopback()) {
+			// The diagnostics endpoints expose panel topology and sync errors
+			// without authentication. Binding beyond loopback is allowed but
+			// should be a deliberate, firewall-protected choice.
+			issues = append(issues, Issue{Severity: SeverityWarning, Path: "Diagnostics.Listen", Message: "diagnostics endpoint has no authentication and listens beyond loopback", Suggestion: "bind 127.0.0.1:<port> or protect the listener with a firewall/reverse proxy"})
 		}
 	}
 	for path, filename := range map[string]string{

@@ -27,6 +27,8 @@ import (
 
 // DiagnosticStatus returns sanitized runtime state for all controllers.
 func (p *Panel) DiagnosticStatus() []diagnostics.NodeStatus {
+	// Service is mutated by Start/Close while diagnostics handlers run in
+	// independent goroutines.
 	p.statusMu.RLock()
 	defer p.statusMu.RUnlock()
 	statuses := make([]diagnostics.NodeStatus, 0, len(p.Service))
@@ -203,7 +205,10 @@ func (p *Panel) Start() error {
 			controllerConfig.SnapshotPath = p.panelConfig.Cache.Path
 			controllerConfig.SnapshotMaxAge = p.panelConfig.Cache.MaxAge
 		}
-		p.Service = append(p.Service, controller.New(server, apiClient, controllerConfig, definition.Adapter, definition.Capabilities))
+		runningService := controller.New(server, apiClient, controllerConfig, definition.Adapter, definition.Capabilities)
+		p.statusMu.Lock()
+		p.Service = append(p.Service, runningService)
+		p.statusMu.Unlock()
 	}
 
 	for _, runningService := range p.Service {
@@ -245,7 +250,9 @@ func (p *Panel) closeUnlocked() error {
 			closeErr = err
 		}
 	}
+	p.statusMu.Lock()
 	p.Service = nil
+	p.statusMu.Unlock()
 	if p.Server != nil {
 		if err := p.Server.Close(); err != nil && closeErr == nil {
 			closeErr = err

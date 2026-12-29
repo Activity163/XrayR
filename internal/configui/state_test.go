@@ -22,7 +22,7 @@ func TestStateRoundTripFullConfig(t *testing.T) {
 		Cache:            &panel.CacheConfig{Enable: true, Path: "/tmp/cache", MaxAge: 7200},
 		NodesConfig: []*panel.NodesConfig{{
 			PanelType: "Xboard",
-			ApiConfig: &api.Config{APIHost: "https://panel.example.com", Key: "secret", NodeID: 7, NodeType: "Vless", Timeout: 30, VlessFlow: "xtls-rprx-vision"},
+			ApiConfig: &api.Config{APIHost: "https://panel.example.com", Key: "secret", NodeID: 7, NodeType: "Vless", Timeout: 30, VlessFlow: "xtls-rprx-vision", TokenInHeader: true},
 			ControllerConfig: &controller.Config{
 				ListenIP: "0.0.0.0", SendIP: "0.0.0.0", UpdatePeriodic: 60, DNSType: "AsIs",
 				EnableREALITY:           true,
@@ -39,6 +39,7 @@ func TestStateRoundTripFullConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, roundTrip.NodesConfig, 1)
 	assert.Equal(t, "secret", roundTrip.NodesConfig[0].ApiConfig.Key)
+	assert.True(t, roundTrip.NodesConfig[0].ApiConfig.TokenInHeader)
 	assert.Equal(t, "token", roundTrip.NodesConfig[0].ControllerConfig.CertConfig.DNSEnv["CF_DNS_API_TOKEN"])
 	assert.Equal(t, "private", roundTrip.NodesConfig[0].ControllerConfig.REALITYConfigs.PrivateKey)
 	assert.Equal(t, "80", roundTrip.NodesConfig[0].ControllerConfig.FallBackConfigs[0].Dest)

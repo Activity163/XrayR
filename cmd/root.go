@@ -7,8 +7,8 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
-	"time"
 
 	log "github.com/sirupsen/logrus"
 
@@ -89,7 +89,11 @@ func run() error {
 	if err := p.Start(); err != nil {
 		return err
 	}
-	lastTime := time.Now()
+	// Serialize reload callbacks and shutdown. No event is dropped: an editor
+	// often emits several writes for one save, and the final one is the state
+	// that must be applied. Every candidate is validated before it replaces
+	// the running instance.
+	var reloadMu sync.Mutex
 
 	watcher := viper.New()
 	watcher.SetConfigFile(configPath)
@@ -98,9 +102,8 @@ func run() error {
 	}
 	watcher.WatchConfig()
 	watcher.OnConfigChange(func(e fsnotify.Event) {
-		if !time.Now().After(lastTime.Add(3 * time.Second)) {
-			return
-		}
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
 		newResult, loadErr := config.Load(configPath)
 		if loadErr != nil || newResult.HasErrors() {
 			log.WithError(loadErr).Error("New configuration is invalid; continuing with the previous configuration")
@@ -133,10 +136,15 @@ func run() error {
 			p = candidate
 			panelConfig = newResult.Config
 		}
-		lastTime = time.Now()
 	})
 
-	defer p.Close()
+	defer func() {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		if closeErr := p.Close(); closeErr != nil {
+			log.WithError(closeErr).Warn("Current panel did not close cleanly")
+		}
+	}()
 	runtime.GC()
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, os.Interrupt, os.Kill, syscall.SIGTERM)

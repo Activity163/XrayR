@@ -22,6 +22,8 @@ jobs:
         run: test -z "$(gofmt -l $(find . -name '*.go' -not -path './.git/*' -not -path './.claude/*'))"
       - name: Unit tests
         run: go test ./...
+      - name: Xboard lifecycle integration
+        run: go test -tags=integration -run '^TestXboardNodeLifecycle$' -v ./panel
       - name: Vet
         run: go vet ./...
       - name: Build

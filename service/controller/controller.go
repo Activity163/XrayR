@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sync"
 	"time"
 
@@ -106,6 +107,15 @@ func (c *Controller) Start() error {
 			rules, _ = provider.GetNodeRule()
 		}
 	}
+	if nodeErr != nil {
+		if state, explicit := api.NodeStateFromError(nodeErr); explicit {
+			// Explicit disabled/absent is authoritative. Never resurrect this
+			// node from a snapshot; stay idle and let the periodic monitor
+			// notice a later re-enable or recreation of the same node ID.
+			c.deactivateNode(state, nodeErr)
+			return c.startMonitors()
+		}
+	}
 	if nodeErr != nil && c.snapshotStore != nil {
 		var savedAt time.Time
 		newNodeInfo, userInfo, rules, savedAt, nodeErr = c.snapshotStore.Load()
@@ -119,22 +129,26 @@ func (c *Controller) Start() error {
 	if err := validateRuntimeSnapshot(newNodeInfo, userInfo); err != nil {
 		return err
 	}
+	newTag := c.buildNodeTagFor(newNodeInfo)
+	c.stateMu.Lock()
 	c.nodeInfo = newNodeInfo
 	c.userList = userInfo
-	c.Tag = c.buildNodeTag()
+	c.Tag = newTag
+	c.stateMu.Unlock()
 
 	if err := c.addNewTag(newNodeInfo); err != nil {
+		c.deactivateNode("", err)
 		return err
 	}
 	if err := c.addNewUser(userInfo, newNodeInfo); err != nil {
-		_ = c.removeOldTag(c.Tag)
+		c.deactivateNode("", err)
 		return err
 	}
-	if err := c.AddInboundLimiter(c.Tag, newNodeInfo.SpeedLimit, userInfo, c.config.GlobalDeviceLimitConfig); err != nil {
+	if err := c.AddInboundLimiter(newTag, newNodeInfo.SpeedLimit, userInfo, c.config.GlobalDeviceLimitConfig); err != nil {
 		c.logger.Print(err)
 	}
 	if rules != nil && len(*rules) > 0 {
-		if err := c.UpdateRule(c.Tag, *rules); err != nil {
+		if err := c.UpdateRule(newTag, *rules); err != nil {
 			c.logger.Print(err)
 		}
 	}
@@ -151,23 +165,31 @@ func (c *Controller) Start() error {
 		c.limitedUsers = make(map[api.UserInfo]LimitInfo)
 		c.warnedUsers = make(map[api.UserInfo]int)
 	}
-	c.tasks = append(c.tasks,
-		periodicTask{tag: "node monitor", Periodic: &task.Periodic{Interval: time.Duration(c.config.UpdatePeriodic) * time.Second, Execute: c.nodeInfoMonitor}},
-		periodicTask{tag: "user monitor", Periodic: &task.Periodic{Interval: time.Duration(c.config.UpdatePeriodic) * time.Second, Execute: c.userInfoMonitor}},
-	)
-	if c.nodeInfo.EnableTLS && !c.config.EnableREALITY {
-		c.tasks = append(c.tasks, periodicTask{tag: "cert monitor", Periodic: &task.Periodic{Interval: time.Duration(c.config.UpdatePeriodic) * time.Minute, Execute: c.certMonitor}})
-	}
-	for i := range c.tasks {
-		c.logger.Printf("Start %s periodic task", c.tasks[i].tag)
-		go c.tasks[i].Start()
-	}
 	c.stateMu.Lock()
 	c.lastSync = time.Now()
 	c.lastError = ""
 	c.stateMu.Unlock()
-	observability.LastSync.WithLabelValues(c.panelType, c.nodeInfo.NodeType).Set(float64(time.Now().Unix()))
-	observability.Users.WithLabelValues(c.panelType, c.nodeInfo.NodeType).Set(float64(len(*c.userList)))
+	observability.LastSync.WithLabelValues(c.panelType, newNodeInfo.NodeType).Set(float64(time.Now().Unix()))
+	observability.Users.WithLabelValues(c.panelType, newNodeInfo.NodeType).Set(float64(len(*userInfo)))
+	return c.startMonitors()
+}
+
+func (c *Controller) startMonitors() error {
+	interval := time.Duration(c.config.UpdatePeriodic) * time.Second
+	if interval <= 0 {
+		return errors.New("UpdatePeriodic must be greater than zero")
+	}
+	c.tasks = append(c.tasks,
+		periodicTask{tag: "node monitor", Periodic: &task.Periodic{Interval: interval, Execute: c.nodeInfoMonitor}},
+		periodicTask{tag: "user monitor", Periodic: &task.Periodic{Interval: interval, Execute: c.userInfoMonitor}},
+		// Always install the cert task. A node that starts disabled can later
+		// be re-enabled with TLS and still needs certificate renewal.
+		periodicTask{tag: "cert monitor", Periodic: &task.Periodic{Interval: time.Duration(c.config.UpdatePeriodic) * time.Minute, Execute: c.certMonitor}},
+	)
+	for i := range c.tasks {
+		c.logger.Printf("Start %s periodic task", c.tasks[i].tag)
+		go c.tasks[i].Start()
+	}
 	return nil
 }
 
@@ -175,8 +197,8 @@ func validateRuntimeSnapshot(node *api.NodeInfo, users *[]api.UserInfo) error {
 	if node == nil || node.Port == 0 {
 		return errors.New("server port must be greater than zero")
 	}
-	if users == nil || len(*users) == 0 {
-		return errors.New("user list is empty")
+	if users == nil {
+		return errors.New("user list is missing")
 	}
 	return nil
 }
@@ -222,161 +244,230 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	}
 
 	// First fetch Node Info
-	var nodeInfoChanged = true
 	newNodeInfo, err := c.apiClient.GetNodeInfo()
 	if err != nil {
 		if err.Error() == api.NodeNotModified {
-			nodeInfoChanged = false
+			c.stateMu.RLock()
 			newNodeInfo = c.nodeInfo
+			c.stateMu.RUnlock()
+			if newNodeInfo == nil {
+				// No active base exists to merge a 304 into (for example just
+				// after an explicit disable). Force a full representation next
+				// time instead of using a missing configuration.
+				c.invalidateAPICache()
+				return nil
+			}
+		} else if state, explicit := api.NodeStateFromError(err); explicit {
+			c.deactivateNode(state, err)
+			return nil
 		} else {
-			c.logger.Print(err)
+			c.recordSyncError(fmt.Errorf("node sync failed: %w", err))
 			return nil
 		}
-	}
-	if newNodeInfo.Port == 0 {
-		return errors.New("server port must > 0")
 	}
 
 	// Update User
-	var usersChanged = true
 	newUserInfo, err := c.apiClient.GetUserList()
 	if err != nil {
 		if err.Error() == api.UserNotModified {
-			usersChanged = false
+			c.stateMu.RLock()
 			newUserInfo = c.userList
+			c.stateMu.RUnlock()
+			if newUserInfo == nil {
+				c.invalidateAPICache()
+				return nil
+			}
+		} else if state, explicit := api.NodeStateFromError(err); explicit {
+			c.deactivateNode(state, err)
+			return nil
 		} else {
-			c.logger.Print(err)
+			c.recordSyncError(fmt.Errorf("user sync failed: %w", err))
 			return nil
 		}
 	}
+	if validateErr := validateRuntimeSnapshot(newNodeInfo, newUserInfo); validateErr != nil {
+		c.recordSyncError(validateErr)
+		return nil
+	}
+
+	c.stateMu.RLock()
+	currentNode, currentUsers, currentTag := c.nodeInfo, c.userList, c.Tag
+	c.stateMu.RUnlock()
 
 	// Apply a node change transactionally. Validate the complete replacement
 	// before removing the active tag, then rebuild the previous snapshot if any
 	// runtime operation fails.
-	if nodeInfoChanged {
-		c.stateMu.RLock()
-		currentNode := c.nodeInfo
-		c.stateMu.RUnlock()
-		if !reflect.DeepEqual(currentNode, newNodeInfo) {
-			if err := validateRuntimeSnapshot(newNodeInfo, newUserInfo); err != nil {
-				c.recordSyncError(err)
-				return nil
-			}
-			newTag := fmt.Sprintf("%s_%s_%d", newNodeInfo.NodeType, c.config.ListenIP, newNodeInfo.Port)
-			if newNodeInfo.NodeType != "Shadowsocks-Plugin" {
-				if _, err := InboundBuilder(c.config, newNodeInfo, newTag); err != nil {
-					c.recordSyncError(err)
-					return nil
-				}
-				if _, err := OutboundBuilder(c.config, newNodeInfo, newTag); err != nil {
-					c.recordSyncError(err)
-					return nil
-				}
-			}
-
-			c.stateMu.Lock()
-			oldNode, oldUsers, oldTag := c.nodeInfo, c.userList, c.Tag
-			if err := c.removeOldTag(oldTag); err != nil {
-				c.stateMu.Unlock()
-				c.recordSyncError(err)
-				return nil
-			}
-			_ = c.DeleteInboundLimiter(oldTag)
-			c.nodeInfo, c.userList, c.Tag = newNodeInfo, newUserInfo, newTag
-			applyErr := c.addNewTag(newNodeInfo)
-			if applyErr == nil {
-				applyErr = c.addNewUser(newUserInfo, newNodeInfo)
-			}
-			if applyErr == nil {
-				applyErr = c.AddInboundLimiter(newTag, newNodeInfo.SpeedLimit, newUserInfo, c.config.GlobalDeviceLimitConfig)
-			}
-			if applyErr != nil {
-				_ = c.removeOldTag(newTag)
-				_ = c.DeleteInboundLimiter(newTag)
-				c.nodeInfo, c.userList, c.Tag = oldNode, oldUsers, oldTag
-				rollbackErr := c.addNewTag(oldNode)
-				if rollbackErr == nil {
-					rollbackErr = c.addNewUser(oldUsers, oldNode)
-				}
-				if rollbackErr == nil {
-					rollbackErr = c.AddInboundLimiter(oldTag, oldNode.SpeedLimit, oldUsers, c.config.GlobalDeviceLimitConfig)
-				}
-				c.stateMu.Unlock()
-				if rollbackErr != nil {
-					c.recordSyncError(fmt.Errorf("apply failed: %v; rollback failed: %w", applyErr, rollbackErr))
-				} else {
-					c.recordSyncError(fmt.Errorf("new node configuration rejected and rolled back: %w", applyErr))
-				}
-				return nil
-			}
-			c.lastSync, c.lastError = time.Now(), ""
+	if currentNode == nil || !reflect.DeepEqual(currentNode, newNodeInfo) || currentTag == "" {
+		if err := c.replaceNode(newNodeInfo, newUserInfo); err != nil {
+			c.recordSyncError(err)
+			return nil
+		}
+	} else if !reflect.DeepEqual(currentUsers, newUserInfo) {
+		c.stateMu.Lock()
+		if c.Tag != currentTag || c.nodeInfo == nil {
 			c.stateMu.Unlock()
-			nodeInfoChanged = true
+			return nil
+		}
+		deleted, added := compareUserList(currentUsers, newUserInfo)
+		applyErr := error(nil)
+		if len(deleted) > 0 {
+			deletedEmail := make([]string, len(deleted))
+			for i, u := range deleted {
+				deletedEmail[i] = fmt.Sprintf("%s|%s|%d", currentTag, u.Email, u.UID)
+			}
+			if err := c.removeUsers(deletedEmail, currentTag); err != nil {
+				applyErr = fmt.Errorf("remove users: %w", err)
+			}
+		}
+		if applyErr == nil && len(added) > 0 {
+			if err := c.addNewUser(&added, currentNode); err != nil {
+				applyErr = fmt.Errorf("add users: %w", err)
+			}
+		}
+		if applyErr == nil && len(added) > 0 {
+			if err := c.UpdateInboundLimiter(currentTag, &added); err != nil {
+				applyErr = fmt.Errorf("update limiter: %w", err)
+			}
+		}
+		if applyErr == nil {
+			c.userList = newUserInfo
+			c.stateMu.Unlock()
+			c.logger.Printf("%d user deleted, %d user added", len(deleted), len(added))
 		} else {
-			nodeInfoChanged = false
+			c.stateMu.Unlock()
+			// Keep the old user list and force a full next poll so removal
+			// failures are retried rather than silently accepting stale access.
+			c.invalidateAPICache()
+			c.recordSyncError(applyErr)
+			return nil
 		}
 	}
 
-	// Check Rule
+	c.stateMu.RLock()
+	activeNode, activeUsers, activeTag := c.nodeInfo, c.userList, c.Tag
+	c.stateMu.RUnlock()
+	if activeNode == nil || activeUsers == nil || activeTag == "" {
+		return nil
+	}
+
+	var rules *[]api.DetectRule
 	if !c.config.DisableGetRule && c.capabilities.Rules {
 		if provider, ok := c.apiClient.(api.RuleProvider); ok {
-			if ruleList, err := provider.GetNodeRule(); err != nil {
+			rules, err = provider.GetNodeRule()
+			if err != nil {
 				if err.Error() != api.RuleNotModified {
 					c.logger.Printf("Get rule list failed: %s", err)
 				}
-			} else if len(*ruleList) > 0 {
-				if err := c.UpdateRule(c.Tag, *ruleList); err != nil {
+			} else if rules != nil && len(*rules) > 0 {
+				if err := c.UpdateRule(activeTag, *rules); err != nil {
 					c.logger.Print(err)
 				}
 			}
 		}
 	}
 
-	if !nodeInfoChanged {
-		var deleted, added []api.UserInfo
-		if usersChanged {
-			deleted, added = compareUserList(c.userList, newUserInfo)
-			if len(deleted) > 0 {
-				deletedEmail := make([]string, len(deleted))
-				for i, u := range deleted {
-					deletedEmail[i] = fmt.Sprintf("%s|%s|%d", c.Tag, u.Email, u.UID)
-				}
-				err := c.removeUsers(deletedEmail, c.Tag)
-				if err != nil {
-					c.logger.Print(err)
-				}
-			}
-			if len(added) > 0 {
-				err = c.addNewUser(&added, c.nodeInfo)
-				if err != nil {
-					c.logger.Print(err)
-				}
-				// Update Limiter
-				if err := c.UpdateInboundLimiter(c.Tag, &added); err != nil {
-					c.logger.Print(err)
-				}
-			}
-		}
-		c.logger.Printf("%d user deleted, %d user added", len(deleted), len(added))
-	}
-	c.userList = newUserInfo
 	if c.snapshotStore != nil {
-		var rules *[]api.DetectRule
-		if !c.config.DisableGetRule {
-			if provider, ok := c.apiClient.(api.RuleProvider); ok {
-				rules, _ = provider.GetNodeRule()
-			}
-		}
-		if err := c.snapshotStore.Save(c.nodeInfo, c.userList, rules); err != nil {
+		if err := c.snapshotStore.Save(activeNode, activeUsers, rules); err != nil {
 			c.logger.WithError(err).Warn("Failed to update runtime snapshot")
 		}
 	}
+	now := time.Now()
 	c.stateMu.Lock()
-	c.lastSync, c.lastError = time.Now(), ""
+	c.lastSync, c.lastError = now, ""
 	c.stateMu.Unlock()
-	observability.LastSync.WithLabelValues(c.panelType, c.nodeInfo.NodeType).Set(float64(time.Now().Unix()))
-	observability.Users.WithLabelValues(c.panelType, c.nodeInfo.NodeType).Set(float64(len(*c.userList)))
+	observability.LastSync.WithLabelValues(c.panelType, activeNode.NodeType).Set(float64(now.Unix()))
+	observability.Users.WithLabelValues(c.panelType, activeNode.NodeType).Set(float64(len(*activeUsers)))
 	return nil
+}
+
+// replaceNode installs a new node representation and rebuilds its runtime
+// handlers transactionally. It is also the recovery path from idle/disabled.
+func (c *Controller) replaceNode(newNodeInfo *api.NodeInfo, newUserInfo *[]api.UserInfo) error {
+	newTag := c.buildNodeTagFor(newNodeInfo)
+	if newNodeInfo.NodeType != "Shadowsocks-Plugin" {
+		if _, err := InboundBuilder(c.config, newNodeInfo, newTag); err != nil {
+			return fmt.Errorf("reject inbound config: %w", err)
+		}
+		if _, err := OutboundBuilder(c.config, newNodeInfo, newTag); err != nil {
+			return fmt.Errorf("reject outbound config: %w", err)
+		}
+	}
+
+	c.stateMu.Lock()
+	oldNode, oldUsers, oldTag := c.nodeInfo, c.userList, c.Tag
+	if oldTag != "" {
+		if err := c.removeOldTag(oldTag); err != nil {
+			c.stateMu.Unlock()
+			return fmt.Errorf("remove previous runtime: %w", err)
+		}
+		_ = c.DeleteInboundLimiter(oldTag)
+	}
+	c.nodeInfo, c.userList, c.Tag = newNodeInfo, newUserInfo, newTag
+	applyErr := c.addNewTag(newNodeInfo)
+	if applyErr == nil {
+		applyErr = c.addNewUser(newUserInfo, newNodeInfo)
+	}
+	if applyErr == nil {
+		applyErr = c.AddInboundLimiter(newTag, newNodeInfo.SpeedLimit, newUserInfo, c.config.GlobalDeviceLimitConfig)
+	}
+	if applyErr == nil {
+		c.stateMu.Unlock()
+		return nil
+	}
+
+	_ = c.removeOldTag(newTag)
+	_ = c.DeleteInboundLimiter(newTag)
+	c.nodeInfo, c.userList, c.Tag = oldNode, oldUsers, oldTag
+	rollbackErr := error(nil)
+	if oldNode != nil && oldTag != "" {
+		rollbackErr = c.addNewTag(oldNode)
+		if rollbackErr == nil {
+			rollbackErr = c.addNewUser(oldUsers, oldNode)
+		}
+		if rollbackErr == nil {
+			rollbackErr = c.AddInboundLimiter(oldTag, oldNode.SpeedLimit, oldUsers, c.config.GlobalDeviceLimitConfig)
+		}
+	}
+	c.stateMu.Unlock()
+	if rollbackErr != nil {
+		return fmt.Errorf("apply failed: %v; rollback failed: %w", applyErr, rollbackErr)
+	}
+	return fmt.Errorf("new node configuration rejected and rolled back: %w", applyErr)
+}
+
+func (c *Controller) invalidateAPICache() {
+	if invalidator, ok := c.apiClient.(interface{ InvalidateCache() }); ok {
+		invalidator.InvalidateCache()
+	}
+}
+
+// deactivateNode stops serving immediately after an explicit disabled/absent
+// signal. It intentionally does not clear the API adapter's polling ability:
+// the periodic monitor remains alive and can reactivate the same node ID.
+func (c *Controller) deactivateNode(state string, cause error) {
+	c.stateMu.Lock()
+	oldTag := c.Tag
+	c.nodeInfo, c.userList, c.Tag = nil, nil, ""
+	if cause != nil {
+		c.lastError = cause.Error()
+	}
+	if oldTag != "" {
+		if err := c.removeOldTag(oldTag); err != nil {
+			c.logger.WithError(err).WithField("tag", oldTag).Warn("Failed to remove handlers while deactivating node")
+		}
+		_ = c.DeleteInboundLimiter(oldTag)
+	}
+	c.stateMu.Unlock()
+
+	c.invalidateAPICache()
+	if c.snapshotStore != nil {
+		if err := c.snapshotStore.Remove(); err != nil {
+			c.logger.WithError(err).Warn("Failed to remove snapshot for unavailable node")
+		}
+	}
+	if state != "" {
+		c.logger.WithField("node_state", state).Warn("Panel explicitly disabled or removed this node; serving stopped and cached snapshot removed; polling continues")
+	}
 }
 
 func (c *Controller) recordSyncError(err error) {
@@ -387,15 +478,12 @@ func (c *Controller) recordSyncError(err error) {
 }
 
 func (c *Controller) removeOldTag(oldTag string) (err error) {
-	err = c.removeInbound(oldTag)
-	if err != nil {
-		return err
+	if oldTag == "" {
+		return nil
 	}
-	err = c.removeOutbound(oldTag)
-	if err != nil {
-		return err
-	}
-	return nil
+	inboundErr := c.removeInbound(oldTag)
+	outboundErr := c.removeOutbound(oldTag)
+	return errors.Join(inboundErr, outboundErr)
 }
 
 func (c *Controller) addNewTag(newNodeInfo *api.NodeInfo) (err error) {
@@ -483,7 +571,7 @@ func (c *Controller) addNewUser(userInfo *[]api.UserInfo, nodeInfo *api.NodeInfo
 	switch nodeInfo.NodeType {
 	case "V2ray", "Vmess", "Vless":
 		if nodeInfo.EnableVless || (nodeInfo.NodeType == "Vless" && nodeInfo.NodeType != "Vmess") {
-			users = c.buildVlessUser(userInfo)
+			users = c.buildVlessUser(userInfo, nodeInfo)
 		} else {
 			users = c.buildVmessUser(userInfo)
 		}
@@ -543,13 +631,17 @@ func compareUserList(old, new *[]api.UserInfo) (deleted, added []api.UserInfo) {
 	return deleted, added
 }
 
-func limitUser(c *Controller, user api.UserInfo, silentUsers *[]api.UserInfo) {
+func formatUserTag(tag string, user *api.UserInfo) string {
+	return fmt.Sprintf("%s|%s|%d", tag, user.Email, user.UID)
+}
+
+func limitUser(c *Controller, user api.UserInfo, silentUsers *[]api.UserInfo, tag string) {
 	c.limitedUsers[user] = LimitInfo{
 		end:               time.Now().Unix() + int64(c.config.AutoSpeedLimitConfig.LimitDuration*60),
 		currentSpeedLimit: c.config.AutoSpeedLimitConfig.LimitSpeed,
 		originSpeedLimit:  user.SpeedLimit,
 	}
-	c.logger.Printf("Limit User: %s Speed: %d End: %s", c.buildUserTag(&user), c.config.AutoSpeedLimitConfig.LimitSpeed, time.Unix(c.limitedUsers[user].end, 0).Format("01-02 15:04:05"))
+	c.logger.Printf("Limit User: %s Speed: %d End: %s", formatUserTag(tag, &user), c.config.AutoSpeedLimitConfig.LimitSpeed, time.Unix(c.limitedUsers[user].end, 0).Format("01-02 15:04:05"))
 	user.SpeedLimit = uint64((c.config.AutoSpeedLimitConfig.LimitSpeed * 1000000) / 8)
 	*silentUsers = append(*silentUsers, user)
 }
@@ -559,13 +651,42 @@ func (c *Controller) userInfoMonitor() (err error) {
 		return nil
 	}
 
+	// Take one consistent state snapshot. nodeInfoMonitor replaces these
+	// pointers rather than mutating the values they point to.
+	c.stateMu.RLock()
+	nodeSnapshot := c.nodeInfo
+	tag := c.Tag
+	usersSnapshot := c.userList
+	lastSync := c.lastSync
+	lastError := c.lastError
+	c.stateMu.RUnlock()
+	if nodeSnapshot == nil || usersSnapshot == nil || tag == "" {
+		return nil
+	}
+
 	if c.capabilities.NodeStatusReport {
 		if reporter, ok := c.apiClient.(api.NodeStatusReporter); ok {
-			CPU, Mem, Disk, Uptime, statusErr := serverstatus.GetSystemInfo()
+			info, statusErr := serverstatus.Collect()
 			if statusErr != nil {
-				c.logger.Print(statusErr)
-			} else if statusErr = reporter.ReportNodeStatus(&api.NodeStatus{CPU: CPU, Mem: Mem, Disk: Disk, Uptime: Uptime}); statusErr != nil {
-				c.logger.Print(statusErr)
+				c.logger.WithError(statusErr).Warn("Some system metrics are unavailable; reporting partial node status")
+			}
+			status := &api.NodeStatus{
+				CPU: info.CPU, Mem: info.MemPercent, Disk: info.DiskPercent, Uptime: info.Uptime,
+				MemTotal: info.MemTotal, MemUsed: info.MemUsed,
+				SwapTotal: info.SwapTotal, SwapUsed: info.SwapUsed,
+				DiskTotal: info.DiskTotal, DiskUsed: info.DiskUsed,
+				Users: len(*usersSnapshot), Goroutines: runtime.NumGoroutine(),
+				SyncError: lastError,
+			}
+			if !lastSync.IsZero() {
+				status.LastSyncAt = lastSync.Unix()
+			}
+			if reportErr := reporter.ReportNodeStatus(status); reportErr != nil {
+				c.logger.Print(reportErr)
+				if state, explicit := api.NodeStateFromError(reportErr); explicit {
+					c.deactivateNode(state, reportErr)
+					return nil
+				}
 			}
 		}
 	}
@@ -577,14 +698,14 @@ func (c *Controller) userInfoMonitor() (err error) {
 			if time.Now().Unix() > limitInfo.end {
 				user.SpeedLimit = limitInfo.originSpeedLimit
 				toReleaseUsers = append(toReleaseUsers, user)
-				c.logger.Printf("User: %s Speed: %d End: nil (Unlimit)", c.buildUserTag(&user), user.SpeedLimit)
+				c.logger.Printf("User: %s Speed: %d End: nil (Unlimit)", formatUserTag(tag, &user), user.SpeedLimit)
 				delete(c.limitedUsers, user)
 			} else {
-				c.logger.Printf("User: %s Speed: %d End: %s", c.buildUserTag(&user), limitInfo.currentSpeedLimit, time.Unix(c.limitedUsers[user].end, 0).Format("01-02 15:04:05"))
+				c.logger.Printf("User: %s Speed: %d End: %s", formatUserTag(tag, &user), limitInfo.currentSpeedLimit, time.Unix(c.limitedUsers[user].end, 0).Format("01-02 15:04:05"))
 			}
 		}
 		if len(toReleaseUsers) > 0 {
-			if err := c.UpdateInboundLimiter(c.Tag, &toReleaseUsers); err != nil {
+			if err := c.UpdateInboundLimiter(tag, &toReleaseUsers); err != nil {
 				c.logger.Print(err)
 			}
 		}
@@ -596,8 +717,8 @@ func (c *Controller) userInfoMonitor() (err error) {
 	AutoSpeedLimit := int64(c.config.AutoSpeedLimitConfig.Limit)
 	UpdatePeriodic := int64(c.config.UpdatePeriodic)
 	limitedUsers := make([]api.UserInfo, 0)
-	for _, user := range *c.userList {
-		userTag := c.buildUserTag(&user)
+	for _, user := range *usersSnapshot {
+		userTag := formatUserTag(tag, &user)
 		up, down, upCounter, downCounter := c.getTraffic(userTag)
 		if down > 0 {
 			c.logger.Printf("Traffic counted: tag=%s up=%d down=%d", userTag, up, down)
@@ -607,11 +728,11 @@ func (c *Controller) userInfoMonitor() (err error) {
 				if down > AutoSpeedLimit*1000000*UpdatePeriodic/8 || up > AutoSpeedLimit*1000000*UpdatePeriodic/8 {
 					if _, ok := c.limitedUsers[user]; !ok {
 						if c.config.AutoSpeedLimitConfig.WarnTimes == 0 {
-							limitUser(c, user, &limitedUsers)
+							limitUser(c, user, &limitedUsers, tag)
 						} else {
 							c.warnedUsers[user]++
 							if c.warnedUsers[user] > c.config.AutoSpeedLimitConfig.WarnTimes {
-								limitUser(c, user, &limitedUsers)
+								limitUser(c, user, &limitedUsers, tag)
 								delete(c.warnedUsers, user)
 							}
 						}
@@ -632,7 +753,7 @@ func (c *Controller) userInfoMonitor() (err error) {
 		}
 	}
 	if len(limitedUsers) > 0 {
-		if err := c.UpdateInboundLimiter(c.Tag, &limitedUsers); err != nil {
+		if err := c.UpdateInboundLimiter(tag, &limitedUsers); err != nil {
 			c.logger.Print(err)
 		}
 	}
@@ -653,6 +774,10 @@ func (c *Controller) userInfoMonitor() (err error) {
 		if reportErr != nil {
 			observability.TrafficFailures.WithLabelValues(c.panelType).Inc()
 			c.logger.Print(reportErr)
+			if state, explicit := api.NodeStateFromError(reportErr); explicit {
+				c.deactivateNode(state, reportErr)
+				return nil
+			}
 		} else {
 			c.resetTraffic(&upCounterList, &downCounterList)
 		}
@@ -660,13 +785,19 @@ func (c *Controller) userInfoMonitor() (err error) {
 
 	if c.capabilities.OnlineUserReport {
 		if reporter, ok := c.apiClient.(api.OnlineUserReporter); ok {
-			if onlineDevice, onlineErr := c.GetOnlineDevice(c.Tag); onlineErr != nil {
+			if onlineDevice, onlineErr := c.GetOnlineDevice(tag); onlineErr != nil {
 				c.logger.Print(onlineErr)
-			} else if len(*onlineDevice) > 0 {
+			} else if len(*onlineDevice) > 0 || c.capabilities.OnlineUserReportEmpty {
 				if onlineErr = reporter.ReportNodeOnlineUsers(onlineDevice); onlineErr != nil {
 					c.logger.Print(onlineErr)
+					if state, explicit := api.NodeStateFromError(onlineErr); explicit {
+						c.deactivateNode(state, onlineErr)
+						return nil
+					}
 				} else {
-					c.logger.Printf("Report %d online users", len(*onlineDevice))
+					if len(*onlineDevice) > 0 {
+						c.logger.Printf("Report %d online users", len(*onlineDevice))
+					}
 				}
 			}
 		}
@@ -674,11 +805,15 @@ func (c *Controller) userInfoMonitor() (err error) {
 
 	if c.capabilities.IllegalReport {
 		if reporter, ok := c.apiClient.(api.IllegalReporter); ok {
-			if detectResult, detectErr := c.GetDetectResult(c.Tag); detectErr != nil {
+			if detectResult, detectErr := c.GetDetectResult(tag); detectErr != nil {
 				c.logger.Print(detectErr)
 			} else if len(*detectResult) > 0 {
 				if detectErr = reporter.ReportIllegal(detectResult); detectErr != nil {
 					c.logger.Print(detectErr)
+					if state, explicit := api.NodeStateFromError(detectErr); explicit {
+						c.deactivateNode(state, detectErr)
+						return nil
+					}
 				} else {
 					c.logger.Printf("Report %d illegal behaviors", len(*detectResult))
 				}
@@ -688,8 +823,8 @@ func (c *Controller) userInfoMonitor() (err error) {
 	return nil
 }
 
-func (c *Controller) buildNodeTag() string {
-	return fmt.Sprintf("%s_%s_%d", c.nodeInfo.NodeType, c.config.ListenIP, c.nodeInfo.Port)
+func (c *Controller) buildNodeTagFor(nodeInfo *api.NodeInfo) string {
+	return fmt.Sprintf("%s_%s_%d", nodeInfo.NodeType, c.config.ListenIP, nodeInfo.Port)
 }
 
 // func (c *Controller) logPrefix() string {
@@ -698,7 +833,10 @@ func (c *Controller) buildNodeTag() string {
 
 // Check Cert
 func (c *Controller) certMonitor() error {
-	if c.nodeInfo.EnableTLS && c.config.EnableREALITY == false && c.config.CertConfig != nil {
+	c.stateMu.RLock()
+	currentNode := c.nodeInfo
+	c.stateMu.RUnlock()
+	if currentNode != nil && currentNode.EnableTLS && c.config.EnableREALITY == false && c.config.CertConfig != nil {
 		switch c.config.CertConfig.CertMode {
 		case "dns", "http", "tls":
 			lego, err := mylego.New(c.config.CertConfig)

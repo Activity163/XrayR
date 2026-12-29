@@ -43,12 +43,12 @@ func (c *Controller) buildVmessUser(userInfo *[]api.UserInfo) (users []*protocol
 	return users
 }
 
-func (c *Controller) buildVlessUser(userInfo *[]api.UserInfo) (users []*protocol.User) {
+func (c *Controller) buildVlessUser(userInfo *[]api.UserInfo, nodeInfo *api.NodeInfo) (users []*protocol.User) {
 	users = make([]*protocol.User, len(*userInfo))
 	for i, user := range *userInfo {
 		vlessAccount := &vless.Account{
 			Id:   user.UUID,
-			Flow: c.nodeInfo.VlessFlow,
+			Flow: nodeInfo.VlessFlow,
 		}
 		users[i] = &protocol.User{
 			Level:   0,

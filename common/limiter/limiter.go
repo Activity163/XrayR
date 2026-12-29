@@ -38,6 +38,7 @@ type InboundInfo struct {
 		config         *GlobalDeviceLimitConfig
 		globalOnlineIP *marshaler.Marshaler
 	}
+	globalLimitMu sync.Mutex
 }
 
 type Limiter struct {
@@ -226,9 +227,14 @@ func (l *Limiter) GetUserBucket(tag string, email string, ip string) (limiter *r
 
 // Global device limit
 func globalLimit(inboundInfo *InboundInfo, email string, uid int, ip string, deviceLimit int) bool {
-
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(inboundInfo.GlobalLimit.config.Timeout)*time.Second)
 	defer cancel()
+
+	// Serialize read-check-write for the shared cache entry. Get returns a
+	// decoded map per call, but concurrent first requests previously raced on
+	// separate "not found" results and could overwrite each other's devices.
+	inboundInfo.globalLimitMu.Lock()
+	defer inboundInfo.globalLimitMu.Unlock()
 
 	// reformat email for unique key
 	uniqueKey := strings.Replace(email, inboundInfo.Tag, strconv.Itoa(deviceLimit), 1)
@@ -236,8 +242,11 @@ func globalLimit(inboundInfo *InboundInfo, email string, uid int, ip string, dev
 	v, err := inboundInfo.GlobalLimit.globalOnlineIP.Get(ctx, uniqueKey, new(map[string]int))
 	if err != nil {
 		if _, ok := err.(*store.NotFound); ok {
-			// If the email is a new device
-			go pushIP(inboundInfo, uniqueKey, &map[string]int{ip: uid})
+			// First observed device for this key. Store synchronously while
+			// holding the mutex before the next request can inspect the cache.
+			if pushErr := pushIP(ctx, inboundInfo, uniqueKey, &map[string]int{ip: uid}); pushErr != nil {
+				errors.LogErrorInner(context.Background(), pushErr, "cache service")
+			}
 		} else {
 			errors.LogErrorInner(context.Background(), err, "cache service")
 		}
@@ -245,28 +254,31 @@ func globalLimit(inboundInfo *InboundInfo, email string, uid int, ip string, dev
 	}
 
 	ipMap := v.(*map[string]int)
-	// Reject device reach limit directly
-	if deviceLimit > 0 && len(*ipMap) > deviceLimit {
-		return true
-	}
-
-	// If the ip is not in cache
-	if _, ok := (*ipMap)[ip]; !ok {
-		(*ipMap)[ip] = uid
-		go pushIP(inboundInfo, uniqueKey, ipMap)
+	// A known IP is always allowed. A new IP is rejected before insertion once
+	// the limit is already full; previously the check used len > limit before
+	// adding, which allowed limit+1 devices.
+	if _, exists := (*ipMap)[ip]; !exists {
+		if deviceLimit > 0 && len(*ipMap) >= deviceLimit {
+			return true
+		}
+		// Copy instead of mutating a map that a concurrent cache write may be
+		// serializing.
+		next := make(map[string]int, len(*ipMap)+1)
+		for existingIP, existingUID := range *ipMap {
+			next[existingIP] = existingUID
+		}
+		next[ip] = uid
+		if pushErr := pushIP(ctx, inboundInfo, uniqueKey, &next); pushErr != nil {
+			errors.LogErrorInner(context.Background(), pushErr, "cache service")
+		}
 	}
 
 	return false
 }
 
 // push the ip to cache
-func pushIP(inboundInfo *InboundInfo, uniqueKey string, ipMap *map[string]int) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(inboundInfo.GlobalLimit.config.Timeout)*time.Second)
-	defer cancel()
-
-	if err := inboundInfo.GlobalLimit.globalOnlineIP.Set(ctx, uniqueKey, ipMap); err != nil {
-		errors.LogErrorInner(context.Background(), err, "cache service")
-	}
+func pushIP(ctx context.Context, inboundInfo *InboundInfo, uniqueKey string, ipMap *map[string]int) error {
+	return inboundInfo.GlobalLimit.globalOnlineIP.Set(ctx, uniqueKey, ipMap)
 }
 
 // determineRate returns the minimum non-zero rate

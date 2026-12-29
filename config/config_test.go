@@ -34,6 +34,50 @@ Nodes:
 	assert.Equal(t, SeverityWarning, result.Issues[0].Severity)
 }
 
+func TestDecodeAcceptsXboardHeaderTokenOption(t *testing.T) {
+	result, err := Decode(strings.NewReader(`
+ConfigVersion: 1
+Nodes:
+  - PanelType: Xboard
+    ApiConfig:
+      ApiHost: https://panel.example.com
+      ApiKey: key
+      NodeID: 1
+      NodeType: vless
+      TokenInHeader: true
+`))
+	require.NoError(t, err)
+	require.Len(t, result.Issues, 0)
+	require.NotNil(t, result.Config.NodesConfig[0].ApiConfig)
+	assert.True(t, result.Config.NodesConfig[0].ApiConfig.TokenInHeader)
+}
+
+func TestValidateWarnsAboutExposedUnauthenticatedDiagnostics(t *testing.T) {
+	result, err := Decode(strings.NewReader(`
+ConfigVersion: 1
+Diagnostics:
+  Enable: true
+  Listen: 0.0.0.0:8080
+Nodes:
+  - PanelType: Xboard
+    ApiConfig:
+      ApiHost: https://panel.example.com
+      ApiKey: key
+      NodeID: 1
+      NodeType: Vless
+`))
+	require.NoError(t, err)
+	ApplyDefaults(result.Config, t.TempDir())
+	issues := Validate(result.Config)
+	found := false
+	for _, issue := range issues {
+		if issue.Path == "Diagnostics.Listen" && issue.Severity == SeverityWarning {
+			found = true
+		}
+	}
+	assert.True(t, found, "expected warning for non-loopback diagnostics listener: %#v", issues)
+}
+
 func TestValidateReportsAllRequiredFields(t *testing.T) {
 	result, err := Decode(strings.NewReader(`Nodes:
   - PanelType: Xbord

@@ -7,6 +7,15 @@ import (
 	"net/url"
 )
 
+const (
+	// NodeStateHeader and its values are an explicit lifecycle signal from the
+	// panel. A bare 404 is often just a proxy/route problem and must not be
+	// interpreted as node deletion.
+	NodeStateHeader   = "X-Node-State"
+	NodeStateDisabled = "disabled"
+	NodeStateAbsent   = "absent"
+)
+
 type ErrorKind string
 
 const (
@@ -87,4 +96,32 @@ func sanitizeError(value string) string {
 		}
 	}
 	return value
+}
+
+// NodeStateError is returned only when the panel explicitly states that the
+// node is disabled or no longer exists. Controller treats it differently from
+// transient API failures: it stops serving immediately, removes the cached
+// snapshot, and keeps polling for recovery.
+type NodeStateError struct {
+	State      string
+	Operation  string
+	Panel      string
+	NodeID     int
+	StatusCode int
+}
+
+func (e *NodeStateError) Error() string {
+	if e.State == NodeStateDisabled {
+		return fmt.Sprintf("panel %s disabled node %d (%s): serving stopped", e.Panel, e.NodeID, e.Operation)
+	}
+	return fmt.Sprintf("panel %s no longer has node %d (%s): serving stopped", e.Panel, e.NodeID, e.Operation)
+}
+
+// NodeStateFromError extracts an explicit panel lifecycle signal.
+func NodeStateFromError(err error) (string, bool) {
+	var stateErr *NodeStateError
+	if errors.As(err, &stateErr) {
+		return stateErr.State, true
+	}
+	return "", false
 }

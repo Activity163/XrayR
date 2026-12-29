@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdnet "net"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +38,28 @@ type APIClient struct {
 	LocalRuleList []api.DetectRule
 	resp          atomic.Value
 	eTags         map[string]string
+	eTagMu        sync.Mutex
+	TokenInHeader bool
+}
+
+// canonicalNodeType normalizes user input to the historical protocol names
+// used throughout XrayR. Validation accepts any casing; runtime dispatch must
+// not depend on the operator remembering capital letters.
+func canonicalNodeType(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "v2ray":
+		return "V2ray"
+	case "vmess":
+		return "Vmess"
+	case "vless":
+		return "Vless"
+	case "trojan":
+		return "Trojan"
+	case "shadowsocks":
+		return "Shadowsocks"
+	default:
+		return strings.TrimSpace(value)
+	}
 }
 
 // New create an api instance
@@ -56,19 +80,26 @@ func New(apiConfig *api.Config) *APIClient {
 	})
 	client.SetBaseURL(apiConfig.APIHost)
 
+	nodeTypeName := canonicalNodeType(apiConfig.NodeType)
 	var nodeType string
-
-	if apiConfig.NodeType == "V2ray" && apiConfig.EnableVless {
+	if strings.EqualFold(nodeTypeName, "V2ray") && apiConfig.EnableVless {
 		nodeType = "vless"
 	} else {
-		nodeType = strings.ToLower(apiConfig.NodeType)
+		nodeType = strings.ToLower(nodeTypeName)
 	}
-	// Create Key for each requests
-	client.SetQueryParams(map[string]string{
+	queryParams := map[string]string{
 		"node_id":   strconv.Itoa(apiConfig.NodeID),
 		"node_type": nodeType,
-		"token":     apiConfig.Key,
-	})
+	}
+	if apiConfig.TokenInHeader {
+		// Xboard accepts X-Node-Token. Keeping the secret out of the URL stops
+		// it from leaking into reverse-proxy, CDN, and access logs.
+		client.SetHeader("X-Node-Token", apiConfig.Key)
+	} else {
+		// Compatibility for older V2board-family panels.
+		queryParams["token"] = apiConfig.Key
+	}
+	client.SetQueryParams(queryParams)
 	// Read local rule list
 	localRuleList := readLocalRuleList(apiConfig.RuleListPath)
 	apiClient := &APIClient{
@@ -76,15 +107,38 @@ func New(apiConfig *api.Config) *APIClient {
 		NodeID:        apiConfig.NodeID,
 		Key:           apiConfig.Key,
 		APIHost:       apiConfig.APIHost,
-		NodeType:      apiConfig.NodeType,
+		NodeType:      nodeTypeName,
 		EnableVless:   apiConfig.EnableVless,
 		VlessFlow:     apiConfig.VlessFlow,
 		SpeedLimit:    apiConfig.SpeedLimit,
 		DeviceLimit:   apiConfig.DeviceLimit,
 		LocalRuleList: localRuleList,
 		eTags:         make(map[string]string),
+		TokenInHeader: apiConfig.TokenInHeader,
 	}
 	return apiClient
+}
+
+func (c *APIClient) getETag(key string) string {
+	c.eTagMu.Lock()
+	defer c.eTagMu.Unlock()
+	return c.eTags[key]
+}
+
+func (c *APIClient) setETag(key, value string) {
+	c.eTagMu.Lock()
+	defer c.eTagMu.Unlock()
+	c.eTags[key] = value
+}
+
+// InvalidateCache makes the next poll fetch a full node and user payload.
+// It is used after an explicit disabled/absent signal so a later re-enable
+// cannot be answered with 304 against a cached ETag and leave the controller
+// with no configuration to restore.
+func (c *APIClient) InvalidateCache() {
+	c.eTagMu.Lock()
+	defer c.eTagMu.Unlock()
+	c.eTags = make(map[string]string)
 }
 
 // readLocalRuleList reads the local rule list file
@@ -138,6 +192,14 @@ func (c *APIClient) parseResponse(res *resty.Response, path string, err error) (
 	statusCode := 0
 	if res != nil {
 		statusCode = res.StatusCode()
+		state := strings.ToLower(strings.TrimSpace(res.Header().Get(api.NodeStateHeader)))
+		if (statusCode == 410 && state == api.NodeStateDisabled) ||
+			(statusCode == 404 && state == api.NodeStateAbsent) {
+			return nil, &api.NodeStateError{
+				State: state, Operation: path, Panel: "Xboard",
+				NodeID: c.NodeID, StatusCode: statusCode,
+			}
+		}
 	}
 	if err != nil || statusCode >= 400 {
 		return nil, api.ClassifyError(path, "Xboard", c.NodeID, statusCode, err)
@@ -157,17 +219,16 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 	path := "/api/v1/server/UniProxy/config"
 
 	res, err := c.client.R().
-		SetHeader("If-None-Match", c.eTags["node"]).
+		SetHeader("If-None-Match", c.getETag("node")).
 		ForceContentType("application/json").
 		Get(path)
 
 	// Etag identifier for a specific version of a resource. StatusCode = 304 means no changed
+	if res == nil {
+		return nil, api.ClassifyError(path, "Xboard", c.NodeID, 0, err)
+	}
 	if res.StatusCode() == 304 {
 		return nil, errors.New(api.NodeNotModified)
-	}
-	// update etag
-	if res.Header().Get("Etag") != "" && res.Header().Get("Etag") != c.eTags["node"] {
-		c.eTags["node"] = res.Header().Get("Etag")
 	}
 
 	nodeInfoResp, err := c.parseResponse(res, path, err)
@@ -175,13 +236,13 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 		return nil, err
 	}
 	b, _ := nodeInfoResp.Encode()
-	json.Unmarshal(b, server)
+	if err := json.Unmarshal(b, server); err != nil {
+		return nil, api.ClassifyError(path, "Xboard", c.NodeID, res.StatusCode(), fmt.Errorf("decode node config: %w", err))
+	}
 
 	if server.ServerPort == 0 {
 		return nil, errors.New("server port must > 0")
 	}
-
-	c.resp.Store(server)
 
 	switch c.NodeType {
 	case "V2ray", "Vmess", "Vless":
@@ -198,6 +259,13 @@ func (c *APIClient) GetNodeInfo() (nodeInfo *api.NodeInfo, err error) {
 		return nil, fmt.Errorf("parse node info failed: %s, \nError: %v", res.String(), err)
 	}
 
+	// Cache the valid representation only after every parse/validation step.
+	// Caching an ETag for a malformed response would pin the client to a 304
+	// forever even though it never managed to use that representation.
+	c.resp.Store(server)
+	if eTag := res.Header().Get("Etag"); eTag != "" {
+		c.setETag("node", eTag)
+	}
 	return nodeInfo, nil
 }
 
@@ -214,17 +282,16 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 	}
 
 	res, err := c.client.R().
-		SetHeader("If-None-Match", c.eTags["users"]).
+		SetHeader("If-None-Match", c.getETag("users")).
 		ForceContentType("application/json").
 		Get(path)
 
 	// Etag identifier for a specific version of a resource. StatusCode = 304 means no changed
+	if res == nil {
+		return nil, api.ClassifyError(path, "Xboard", c.NodeID, 0, err)
+	}
 	if res.StatusCode() == 304 {
 		return nil, errors.New(api.UserNotModified)
-	}
-	// update etag
-	if res.Header().Get("Etag") != "" && res.Header().Get("Etag") != c.eTags["users"] {
-		c.eTags["users"] = res.Header().Get("Etag")
 	}
 
 	usersResp, err := c.parseResponse(res, path, err)
@@ -232,10 +299,12 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 		return nil, err
 	}
 	b, _ := usersResp.Get("users").Encode()
-	json.Unmarshal(b, &users)
-	if len(users) == 0 {
-		return nil, errors.New("users is null")
+	if err := json.Unmarshal(b, &users); err != nil {
+		return nil, api.ClassifyError(path, "Xboard", c.NodeID, res.StatusCode(), fmt.Errorf("decode users: %w", err))
 	}
+	// An empty list is a valid response: the last eligible user may have been
+	// deleted, banned, or expired. Treating it as a transport error kept the
+	// previous user list active indefinitely.
 
 	userList := make([]api.UserInfo, len(users))
 	for i := 0; i < len(users); i++ {
@@ -251,7 +320,12 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 			u.SpeedLimit = uint64(users[i].SpeedLimit * 1000000 / 8)
 		}
 
-		u.DeviceLimit = c.DeviceLimit // todo waiting v2board send configuration
+		// A non-zero local setting overrides the panel; zero defers to the
+		// per-user value returned by Xboard (zero there means unlimited).
+		u.DeviceLimit = users[i].DeviceLimit
+		if c.DeviceLimit > 0 {
+			u.DeviceLimit = c.DeviceLimit
+		}
 		u.Email = u.UUID + "@v2board.user"
 		if c.NodeType == "Shadowsocks" {
 			u.Passwd = u.UUID
@@ -259,6 +333,9 @@ func (c *APIClient) GetUserList() (UserList *[]api.UserInfo, err error) {
 		userList[i] = u
 	}
 
+	if eTag := res.Header().Get("Etag"); eTag != "" {
+		c.setETag("users", eTag)
+	}
 	return &userList, nil
 }
 
@@ -283,7 +360,11 @@ func (c *APIClient) ReportUserTraffic(userTraffic *[]api.UserTraffic) error {
 
 // GetNodeRule implements the API interface
 func (c *APIClient) GetNodeRule() (*[]api.DetectRule, error) {
-	routes := c.resp.Load().(*serverConfig).Routes
+	stored := c.resp.Load()
+	if stored == nil {
+		return nil, errors.New("node configuration has not been loaded")
+	}
+	routes := stored.(*serverConfig).Routes
 
 	ruleList := c.LocalRuleList
 
@@ -301,11 +382,65 @@ func (c *APIClient) GetNodeRule() (*[]api.DetectRule, error) {
 
 // ReportNodeStatus implements the API interface
 func (c *APIClient) ReportNodeStatus(nodeStatus *api.NodeStatus) (err error) {
+	if nodeStatus == nil {
+		return errors.New("node status is nil")
+	}
+	payload := map[string]any{
+		"cpu":        nodeStatus.CPU,
+		"uptime":     nodeStatus.Uptime,
+		"users":      nodeStatus.Users,
+		"goroutines": nodeStatus.Goroutines,
+		"mem": map[string]uint64{
+			"total": nodeStatus.MemTotal,
+			"used":  nodeStatus.MemUsed,
+		},
+		"swap": map[string]uint64{
+			"total": nodeStatus.SwapTotal,
+			"used":  nodeStatus.SwapUsed,
+		},
+		"disk": map[string]uint64{
+			"total": nodeStatus.DiskTotal,
+			"used":  nodeStatus.DiskUsed,
+		},
+		"sync": map[string]any{
+			"error":        nodeStatus.SyncError,
+			"last_sync_at": nodeStatus.LastSyncAt,
+		},
+	}
+	path := "/api/v1/server/UniProxy/status"
+	res, err := c.client.R().SetBody(payload).ForceContentType("application/json").Post(path)
+	if _, err := c.parseResponse(res, path, err); err != nil {
+		return err
+	}
 	return nil
 }
 
 // ReportNodeOnlineUsers implements the API interface
 func (c *APIClient) ReportNodeOnlineUsers(onlineUserList *[]api.OnlineUser) error {
+	devices := make(map[int][]string)
+	seen := make(map[int]map[string]struct{})
+	if onlineUserList != nil {
+		for _, online := range *onlineUserList {
+			if online.UID <= 0 || strings.TrimSpace(online.IP) == "" {
+				continue
+			}
+			if seen[online.UID] == nil {
+				seen[online.UID] = make(map[string]struct{})
+			}
+			if _, exists := seen[online.UID][online.IP]; exists {
+				continue
+			}
+			seen[online.UID][online.IP] = struct{}{}
+			devices[online.UID] = append(devices[online.UID], online.IP)
+		}
+	}
+	// An initialized empty map marshals as {}, which Xboard treats as "nobody
+	// online" and uses to clear stale per-user device counts.
+	path := "/api/v1/server/UniProxy/alive"
+	res, err := c.client.R().SetBody(devices).ForceContentType("application/json").Post(path)
+	if _, err := c.parseResponse(res, path, err); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -334,9 +469,21 @@ func (c *APIClient) parseTrojanNodeResponse(s *serverConfig) (*api.NodeInfo, err
 func (c *APIClient) parseSSNodeResponse(s *serverConfig) (*api.NodeInfo, error) {
 	var header json.RawMessage
 
-	if s.Obfs == "http" {
+	obfsMode := strings.ToLower(strings.TrimSpace(s.Obfs))
+	obfsPath := s.ObfsSettings.Path
+	plugin := strings.ToLower(strings.TrimSpace(s.Plugin))
+	if obfsMode == "" && (plugin == "obfs" || plugin == "obfs-local") {
+		opts := parsePluginOptions(s.PluginOpts)
+		if strings.EqualFold(opts["obfs"], "http") {
+			obfsMode = "http"
+			if obfsPath == "" {
+				obfsPath = opts["obfs-path"]
+			}
+		}
+	}
+	if obfsMode == "http" {
 		path := "/"
-		if p := s.ObfsSettings.Path; p != "" {
+		if p := obfsPath; p != "" {
 			if strings.HasPrefix(p, "/") {
 				path = p
 			} else {
@@ -361,22 +508,114 @@ func (c *APIClient) parseSSNodeResponse(s *serverConfig) (*api.NodeInfo, error) 
 	}, nil
 }
 
+func parsePluginOptions(raw string) map[string]string {
+	result := make(map[string]string)
+	for _, pair := range strings.Split(raw, ";") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		key, value, found := strings.Cut(pair, "=")
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			continue
+		}
+		if !found {
+			value = "true"
+		}
+		result[key] = strings.TrimSpace(value)
+	}
+	return result
+}
+
+func networkHost(settings networkSettings) string {
+	if settings.Headers == nil {
+		return ""
+	}
+	var headers map[string]string
+	if err := json.Unmarshal(*settings.Headers, &headers); err != nil {
+		return ""
+	}
+	for key, value := range headers {
+		if strings.EqualFold(key, "Host") {
+			return value
+		}
+	}
+	return ""
+}
+
+// mergeNetworkSettings keeps the camelCase values used by Xboard and only lets
+// a non-zero snake_case value override them. Older V2board derivatives that
+// send only network_settings for VLESS continue to work.
+func mergeNetworkSettings(base, override networkSettings) networkSettings {
+	if override.Path != "" {
+		base.Path = override.Path
+	}
+	if override.Host != "" {
+		base.Host = override.Host
+	}
+	if override.Headers != nil {
+		base.Headers = override.Headers
+	}
+	if override.ServiceName != "" {
+		base.ServiceName = override.ServiceName
+	}
+	if override.Header != nil {
+		base.Header = override.Header
+	}
+	if override.Mode != "" {
+		base.Mode = override.Mode
+	}
+	if len(override.Extra) > 0 && string(override.Extra) != "null" {
+		base.Extra = override.Extra
+	}
+	return base
+}
+
+func formatRealityDestination(rawDest, sni, serverPort string) string {
+	dest := strings.TrimSpace(rawDest)
+	if dest == "" {
+		dest = strings.TrimSpace(sni)
+	}
+	if dest == "" {
+		return ""
+	}
+	// Xboard accepts already-qualified host:port targets, a bare local port,
+	// and Unix socket paths. Those must not have another :server_port appended.
+	if strings.HasPrefix(dest, "/") || strings.HasPrefix(dest, "@") {
+		return dest
+	}
+	if _, _, err := stdnet.SplitHostPort(dest); err == nil {
+		return dest
+	}
+	if _, err := strconv.Atoi(dest); err == nil {
+		return dest
+	}
+	port := strings.TrimSpace(serverPort)
+	if port == "" {
+		port = "443"
+	}
+	host := strings.Trim(dest, "[]")
+	return stdnet.JoinHostPort(host, port)
+}
+
 // parseV2rayNodeResponse parse the response for the given nodeInfo format
 func (c *APIClient) parseV2rayNodeResponse(s *serverConfig) (*api.NodeInfo, error) {
 	var (
 		host          string
 		header        json.RawMessage
+		headers       map[string]string
 		enableTLS     bool
 		enableREALITY bool
 		dest          string
 		xVer          uint64
 	)
 
-	if s.VlessTlsSettings.Dest != "" {
-		dest = s.VlessTlsSettings.Dest
-	} else {
-		dest = s.VlessTlsSettings.Sni
+	isVless := c.EnableVless || strings.EqualFold(c.NodeType, "Vless")
+	if isVless {
+		s.NetworkSettings = mergeNetworkSettings(s.NetworkSettings, s.VlessNetworkSettings)
 	}
+	dest = formatRealityDestination(s.VlessTlsSettings.Dest, s.VlessTlsSettings.Sni, s.VlessTlsSettings.ServerPort)
 	if s.VlessTlsSettings.Xver != 0 {
 		xVer = s.VlessTlsSettings.Xver
 	} else {
@@ -384,43 +623,26 @@ func (c *APIClient) parseV2rayNodeResponse(s *serverConfig) (*api.NodeInfo, erro
 	}
 
 	realityConfig := api.REALITYConfig{
-		Dest:             dest + ":" + s.VlessTlsSettings.ServerPort,
+		Dest:             dest,
 		ProxyProtocolVer: xVer,
 		ServerNames:      []string{s.VlessTlsSettings.Sni},
 		PrivateKey:       s.VlessTlsSettings.PrivateKey,
 		ShortIds:         []string{s.VlessTlsSettings.ShortId},
 	}
 
-	if c.EnableVless {
-		s.NetworkSettings = s.VlessNetworkSettings
-	}
-
 	switch s.Network {
 	case "ws":
-		if s.NetworkSettings.Headers != nil {
-			if httpHeader, err := s.NetworkSettings.Headers.MarshalJSON(); err != nil {
-				return nil, err
-			} else {
-				b, _ := simplejson.NewJson(httpHeader)
-				host = b.Get("Host").MustString()
-			}
-		}
+		host = networkHost(s.NetworkSettings)
 	case "tcp":
 		if s.NetworkSettings.Header != nil {
-			if httpHeader, err := s.NetworkSettings.Header.MarshalJSON(); err != nil {
-				return nil, err
-			} else {
-				header = httpHeader
-			}
+			header = *s.NetworkSettings.Header
 		}
-	case "httpupgrade", "splithttp":
+	case "httpupgrade", "splithttp", "xhttp":
 		if s.NetworkSettings.Headers != nil {
-			if httpHeaders, err := s.NetworkSettings.Headers.MarshalJSON(); err != nil {
+			if err := json.Unmarshal(*s.NetworkSettings.Headers, &headers); err != nil {
 				return nil, err
-			} else {
-				b, _ := simplejson.NewJson(httpHeaders)
-				host = b.Get("Host").MustString()
 			}
+			host = headers["Host"]
 		}
 		if s.NetworkSettings.Host != "" {
 			host = s.NetworkSettings.Host
@@ -449,8 +671,12 @@ func (c *APIClient) parseV2rayNodeResponse(s *serverConfig) (*api.NodeInfo, erro
 		EnableTLS:         enableTLS,
 		Path:              s.NetworkSettings.Path,
 		Host:              host,
-		EnableVless:       c.EnableVless,
+		Headers:           headers,
+		EnableVless:       isVless,
 		VlessFlow:         s.VlessFlow,
+		Decryption:        s.Decryption,
+		Mode:              s.NetworkSettings.Mode,
+		Extra:             s.NetworkSettings.Extra,
 		ServiceName:       s.NetworkSettings.ServiceName,
 		Header:            header,
 		EnableREALITY:     enableREALITY,

@@ -134,7 +134,7 @@ func (s *Store) Load() (*api.NodeInfo, *[]api.UserInfo, *[]api.DetectRule, time.
 	if s.maxAge > 0 && time.Since(payload.SavedAt) > s.maxAge {
 		return nil, nil, nil, time.Time{}, errors.New("snapshot is expired")
 	}
-	if payload.Node.Port == 0 || len(payload.Users) == 0 {
+	if payload.Node.Port == 0 {
 		return nil, nil, nil, time.Time{}, errors.New("snapshot is incomplete")
 	}
 	rules := make([]api.DetectRule, 0, len(payload.Rules))
@@ -151,6 +151,16 @@ func (s *Store) Load() (*api.NodeInfo, *[]api.UserInfo, *[]api.DetectRule, time.
 	node := payload.Node
 	users := payload.Users
 	return &node, &users, &rules, payload.SavedAt, nil
+}
+
+// Remove deletes the cached snapshot for this node. It is used when the panel
+// explicitly reports the node as disabled or absent: stale credentials must
+// not survive into a future restart.
+func (s *Store) Remove() error {
+	if err := os.Remove(s.path()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func payloadChecksum(payload Payload) (string, error) {

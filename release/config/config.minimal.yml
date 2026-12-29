@@ -9,3 +9,4 @@ Nodes:
       ApiKey: CHANGE_ME
       NodeID: 1
       NodeType: Vless
+      TokenInHeader: true

@@ -53,10 +53,15 @@ type API interface {
 // PanelCapabilities describes operations and compatibility behavior exposed by
 // a registered panel adapter.
 type PanelCapabilities struct {
-	Rules                        bool `json:"rules" yaml:"rules"`
-	TrafficReport                bool `json:"traffic_report" yaml:"traffic_report"`
-	NodeStatusReport             bool `json:"node_status_report" yaml:"node_status_report"`
-	OnlineUserReport             bool `json:"online_user_report" yaml:"online_user_report"`
+	Rules            bool `json:"rules" yaml:"rules"`
+	TrafficReport    bool `json:"traffic_report" yaml:"traffic_report"`
+	NodeStatusReport bool `json:"node_status_report" yaml:"node_status_report"`
+	OnlineUserReport bool `json:"online_user_report" yaml:"online_user_report"`
+	// OnlineUserReportEmpty requests an empty online-user report when nobody is
+	// connected. Some panels (Xboard) use it as a heartbeat and need it to clear
+	// per-user online state; older adapters keep the historical "only non-empty"
+	// behaviour and leave this false.
+	OnlineUserReportEmpty        bool `json:"online_user_report_empty" yaml:"online_user_report_empty"`
 	IllegalReport                bool `json:"illegal_report" yaml:"illegal_report"`
 	Shadowsocks2022KeyDerivation bool `json:"shadowsocks_2022_key_derivation" yaml:"shadowsocks_2022_key_derivation"`
 }

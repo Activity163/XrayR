@@ -75,6 +75,7 @@ func nodeGroups(node *NodeState) []*huh.Group {
 		huh.NewGroup(
 			huh.NewNote().Title("Panel behavior"),
 			huh.NewConfirm().Title("Disable panel custom configuration?").Description("When enabled the panel custom config will be ignored.").Value(&node.DisableCustomConfig),
+			huh.NewConfirm().Title("Send API key as X-Node-Token header?").Description("Recommended for Xboard; leave disabled for legacy panels that only accept a token query parameter.").Value(&node.TokenInHeader),
 		),
 		huh.NewGroup(
 			huh.NewNote().Title("Controller").Description("Network binding, synchronization, DNS and reporting behavior."),

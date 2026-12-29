@@ -37,8 +37,9 @@ type configInitOptions struct {
 	skipVerify bool
 	skipDoctor bool
 
-	enableVless bool
-	vlessFlow   string
+	enableVless   bool
+	vlessFlow     string
+	tokenInHeader bool
 
 	certMode             string
 	certDomain           string
@@ -156,7 +157,7 @@ func runConfigInitNonInteractive(cmd *cobra.Command, o *configInitOptions) error
 		APIHost: o.apiHost, Key: o.apiKey, NodeID: o.nodeID, NodeType: nodeType,
 		Timeout: 30, EnableVless: o.enableVless, VlessFlow: o.vlessFlow,
 		SpeedLimit: o.speedLimit, DeviceLimit: o.deviceLimit, RuleListPath: o.ruleListPath,
-		DisableCustomConfig: o.disableCustomConfig,
+		DisableCustomConfig: o.disableCustomConfig, TokenInHeader: o.tokenInHeader,
 	}
 	ctrl := &controller.Config{
 		ListenIP: o.listenIP, SendIP: o.sendIP, UpdatePeriodic: o.updatePeriodic,
@@ -263,6 +264,7 @@ func bindConfigInitFlags(command *cobra.Command, o *configInitOptions) {
 	flags.BoolVar(&o.skipDoctor, "skip-doctor", false, "Skip all Doctor checks")
 	flags.BoolVar(&o.enableVless, "enable-vless", false, "Enable VLESS for V2ray nodes")
 	flags.StringVar(&o.vlessFlow, "vless-flow", "", "VLESS flow")
+	flags.BoolVar(&o.tokenInHeader, "token-in-header", false, "Send API key as X-Node-Token instead of URL query")
 	flags.StringVar(&o.certMode, "cert-mode", "", "TLS certificate mode (none/file/http/tls/dns)")
 	flags.StringVar(&o.certDomain, "cert-domain", "", "Certificate domain")
 	flags.StringVar(&o.certProvider, "cert-provider", "", "DNS provider for ACME challenge")
